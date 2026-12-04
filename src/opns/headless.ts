@@ -11,7 +11,7 @@ import { broadcast, rawTx, utxos } from '../wallet.js';
 import { cancelOpnsListing, listOpns, sellOpns, sendOpns, type OneSatContext } from '@1sat/actions';
 import { brc100Account, withdrawFrom } from '../brc100Actions.js';
 import { bsvUsd } from '../market.js';
-import { allStopped, appendLog, home, readConfig } from '../store.js';
+import { allStopped, appendLog, getLoaded, home, readConfig } from '../store.js';
 import {
   buildQueue,
   HEARTBEAT_MS,
@@ -223,8 +223,22 @@ export type MintOptions = {
   onProgress?: (s: State, p?: Progress & { name: string }) => void;
 };
 
+/**
+ * Minting passes the same gate as every spend, as a $0 "list" action (as `opns relist` does), before the wallet is
+ * opened: paper mode never signs, and a live strategy's rules, the owner's approval of it and the rate limit apply.
+ * The run's spending is limited by --budget, not counted in dollars against the daily cap, so a day already over its
+ * cap doesn't stop a mint. A stopped account is left to the run itself, which reports it as stopped.
+ */
+export function mintGate(account: string) {
+  if (allStopped() || readConfig().accounts[account]?.stopped) return;
+  if (getLoaded(account)?.mode === 'paper') throw new Error('Paper mode: nothing is signed (load the strategy --live, or unload it)');
+  const g = gateAction(account, { kind: 'list', token: 'opns', usd: 0 }, {}, Date.now(), { uncapped: true });
+  if (!g.ok) throw new Error(`Refused: ${g.reason}`);
+}
+
 export async function opnsMint(o: MintOptions): Promise<RunResult> {
   const { account, state, invalid } = prepare(o);
+  mintGate(account);
   if (invalid.length) console.error(`Ignored ${invalid.length} invalid name(s): ${invalid.slice(0, 10).join(', ')}${invalid.length > 10 ? '…' : ''}`);
   if (o.threads) setThreads(o.threads);
   saveState(state, true);
@@ -457,7 +471,10 @@ export async function opnsUnlist(o: { account?: string; names: string[]; to: str
         id = backId;
         mv.sending();
         const watch = watchBroadcast(ctx.wallet);
-        const s = await retryOnBeefDepth(() => sendOpns.execute({ ...ctx, wallet: watch.wallet }, { id, address: o.to }), syncer(w));
+        const s = await retryOnBeefDepth(() => sendOpns.execute({ ...ctx, wallet: watch.wallet }, { id, address: o.to }), syncer(w)).catch((e: unknown) => {
+          mv.failed(watch.mayHaveBroadcast());
+          throw e;
+        });
         if (s.error || !s.txid) {
           mv.failed(!!s.txid || watch.mayHaveBroadcast());
           throw new Error(String(s.error ?? 'send failed'));
@@ -677,7 +694,10 @@ export async function opnsSweep(o: { account?: string; to: string; payTo?: strin
         }
         mv.sending();
         const watch = watchBroadcast(ctx.wallet);
-        const s = await retryOnBeefDepth(() => sendOpns.execute({ ...ctx, wallet: watch.wallet }, { id, address: o.to }), syncer(w));
+        const s = await retryOnBeefDepth(() => sendOpns.execute({ ...ctx, wallet: watch.wallet }, { id, address: o.to }), syncer(w)).catch((e: unknown) => {
+          mv.failed(watch.mayHaveBroadcast());
+          throw e;
+        });
         if (s.error || !s.txid) {
           mv.failed(!!s.txid || watch.mayHaveBroadcast());
           throw new Error(String(s.error ?? 'send failed'));
@@ -773,7 +793,10 @@ export async function opnsSend(o: { account?: string; names: string[]; to: strin
           }
           mv?.sending();
           const watch = watchBroadcast(ctx.wallet);
-          const s = await retryOnBeefDepth(() => sendOpns.execute({ ...ctx, wallet: watch.wallet }, { id, address: o.to }), syncer(w));
+          const s = await retryOnBeefDepth(() => sendOpns.execute({ ...ctx, wallet: watch.wallet }, { id, address: o.to }), syncer(w)).catch((e: unknown) => {
+            mv?.failed(watch.mayHaveBroadcast());
+            throw e;
+          });
           if (s.error || !s.txid) {
             mv?.failed(!!s.txid || watch.mayHaveBroadcast());
             throw new Error(String(s.error ?? 'send failed'));

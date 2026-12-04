@@ -55,13 +55,15 @@ export type GateInput = {
   now: number;
   /** false when a live strategy is loaded that the owner has not signed (owner.ts). Default true (pure tests). */
   liveApproved?: boolean;
+  /** The action's money is limited elsewhere (opns mint's --budget): skip the daily cap, keep every other check. */
+  uncapped?: boolean;
 };
 export type GateResult =
   | { ok: true; paper: boolean; book?: PaperBook; logEntry?: AgentLogEntry }
   | { ok: false; reason: string; rule?: string; logEntry: AgentLogEntry };
 
 /** Pure decision. `book` (paper) and `logEntry` are what the caller persists. */
-export const evaluateGate = ({ account, stopAll, log, loaded, book, action: a, extra = {}, now, liveApproved: liveOk = true }: GateInput): GateResult => {
+export const evaluateGate = ({ account, stopAll, log, loaded, book, action: a, extra = {}, now, liveApproved: liveOk = true, uncapped }: GateInput): GateResult => {
   const refuse = (reason: string, rule?: string): GateResult => ({
     ok: false,
     reason,
@@ -70,7 +72,7 @@ export const evaluateGate = ({ account, stopAll, log, loaded, book, action: a, e
   });
   const paper = loaded?.mode === 'paper';
   const acct = spendAllowed(
-    account ? { identityAddress: account.identityAddress, labels: [], stopped: account.stopped, dailyCapUsd: account.dailyCapUsd, createdAt: account.importedAt } : null,
+    account ? { identityAddress: account.identityAddress, labels: [], stopped: account.stopped, dailyCapUsd: uncapped ? null : account.dailyCapUsd, createdAt: account.importedAt } : null,
     stopAll,
     log,
     paper ? 0 : a.usd,
@@ -127,7 +129,7 @@ export const evaluateGate = ({ account, stopAll, log, loaded, book, action: a, e
  * edit to config.json can't loosen anything (owner.ts). Approve-above is part of that and is never skipped here:
  * there is no code path where the owner PIN approves a spend; the PIN only signs settings.
  */
-export const gateAction = (name: string, action: ActionRequest, extra: GateInput['extra'] = {}, now = Date.now()) => {
+export const gateAction = (name: string, action: ActionRequest, extra: GateInput['extra'] = {}, now = Date.now(), opts: Pick<GateInput, 'uncapped'> = {}) => {
   const st = readOwnerState();
   let account: AccountConfig | null = null;
   try {
@@ -138,8 +140,11 @@ export const gateAction = (name: string, action: ActionRequest, extra: GateInput
   }
   const loaded = getLoaded(name);
   // Spends reserved by other processes (or other requests here) count as if already logged.
-  const log = [...readLog(name), ...readReservations(name)];
-  const res = evaluateGate({ account, stopAll: allStopped(), log, loaded, book: getPaper(name), action, extra, now, liveApproved: liveApproved(st, name, loaded) });
+  // Reservations are read FIRST: settling (no lock) appends to the log, then drops the reservation, so reading the
+  // log first could miss a spend settled in between the two reads. This order can only count it twice (refuses).
+  const reserved = readReservations(name);
+  const log = [...readLog(name), ...reserved];
+  const res = evaluateGate({ account, stopAll: allStopped(), log, loaded, book: getPaper(name), action, extra, now, liveApproved: liveApproved(st, name, loaded), ...opts });
   if (res.ok && res.book) setPaper(name, res.book);
   if (res.logEntry) appendLog(name, res.logEntry);
   return res;

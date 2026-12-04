@@ -13,7 +13,7 @@ import { P2PKH, PrivateKey, Script, Transaction } from '@bsv/sdk';
 const dir = mkdtempSync(join(tmpdir(), 'bwx-serve-safety-'));
 process.env.BWALLETX_HOME = dir;
 const { writeConfig } = await import('./store');
-const { serve, isAuthProtocolCall, hasTokenOutputs } = await import('./brc100');
+const { serve, isAuthProtocolCall, hasTokenOutputs, ownedOutpoints } = await import('./brc100');
 const { issueToken, checkToken } = await import('./servePairing');
 /** Every serve call now needs a pairing token; the tests pair each origin up front. */
 const tokens = new Map<string, string>();
@@ -144,5 +144,43 @@ describe('serve payment safety', () => {
     expect(mcpMaxUsdPerCall({})).toBe(5);
     expect(mcpMaxUsdPerCall({ BWALLETX_MCP_MAX_USD: '20' })).toBe(20);
     expect(mcpMaxUsdPerCall({ BWALLETX_MCP_MAX_USD: 'nope' })).toBe(5);
+  });
+});
+
+describe('serve keeps the account\'s names and tokens, not only its coins (PR #30 review)', () => {
+  const mine = 'ee'.repeat(32) + '.0';
+
+  it("counts every asset basket as the wallet's own, across pages", async () => {
+    const asked: string[] = [];
+    const owned = await ownedOutpoints({
+      listOutputs: async ({ basket, offset }: { basket: string; offset?: number }) => {
+        asked.push(basket);
+        if (basket !== 'opns') return { totalOutputs: 0, outputs: [] };
+        return { totalOutputs: 2, outputs: [{ outpoint: `${'aa'.repeat(32)}.${offset ?? 0}` }] };
+      },
+    } as never);
+    expect(asked).toEqual(expect.arrayContaining(['default', 'opns', '1sat', 'bsv21', 'lock']));
+    expect([...owned]).toEqual([`${'aa'.repeat(32)}.0`, `${'aa'.repeat(32)}.1`]);
+  });
+
+  it('a differently spelt outpoint is still the wallet\'s own', async () => {
+    const { post, calls } = await setup(['shop.example'], { owned: new Set([mine]) });
+    const r = await post('createAction', { ...pay(1), inputs: [{ outpoint: 'EE'.repeat(32) + '.00', inputDescription: 'my name' }], inputBEEF: [1] });
+    expect(r.status).toBe(400);
+    expect(calls).toEqual([]);
+  });
+
+  it('refuses signatures under the keys that lock assets, and relinquishing own outputs, unless allowed', async () => {
+    const sign = (name: string) => ({ protocolID: [0, name], keyID: '1sat 0', counterparty: 'self', data: [1] });
+    const drop = { basket: 'opns', output: mine };
+    const { post, calls } = await setup(['shop.example'], { owned: new Set([mine]) });
+    for (const name of ['onesat', ' OneSat ', 'p 1sat', '3241645161d8']) expect((await post('createSignature', sign(name))).status).toBe(400);
+    expect((await post('relinquishOutput', drop)).status).toBe(400);
+    expect(calls).toEqual([]);
+    expect((await post('createSignature', sign('my app sig'))).status).toBe(200);
+    expect((await post('relinquishOutput', { basket: 'site', output: 'ff'.repeat(32) + '.0' })).status).toBe(200);
+    const ok = await setup(['shop.example'], { owned: new Set([mine]), allowTokenTransfers: true });
+    expect((await ok.post('createSignature', sign('onesat'))).status).toBe(200);
+    expect((await ok.post('relinquishOutput', drop)).status).toBe(200);
   });
 });

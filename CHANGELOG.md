@@ -4,6 +4,11 @@
 
 ### Daily cap
 
+- **`serve` protects names and tokens, not just coins.** Without `--allow-token-transfers` a site can no longer spend
+  an OpNS name, ordinal, token or lock by naming it as an input, ask for a signature under the keys that hold them
+  (protocols `onesat`, `p 1sat` and BRC-29), or drop one of the account's own outputs with `relinquishOutput`.
+- **`opns mint` checks the gate before it starts.** Paper mode never mints; a loaded strategy, the owner's approval of
+  it and the rate limit apply. The run's spending is still limited by `--budget`, not by the daily cap.
 - **Spends reserve their dollars before signing.** Store buys and `buy-listing` now reserve the amount against the
   daily cap before anything is signed, so two requests at once can't both pass it. A spend that may have gone out
   stays counted even if the process stops half way; one that didn't is released.

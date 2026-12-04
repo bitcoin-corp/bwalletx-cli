@@ -349,7 +349,11 @@ const fmtUsd = (n: number) => (n >= 0.01 ? `$${n.toFixed(2)}` : `$${n.toPrecisio
 async function runAction<I>(acct: SellAccount, exec: Exec<I>, input: I, dryRun: boolean): Promise<{ res: Res; built?: BuiltTx; mayHaveBroadcast?: boolean }> {
   if (!dryRun) {
     const watch = watchBroadcast(acct.ctx.wallet);
-    const res = await exec.execute({ ...acct.ctx, wallet: watch.wallet }, input);
+    const res = await exec.execute({ ...acct.ctx, wallet: watch.wallet }, input).catch((e: unknown) => {
+      // A throw before the wallet was asked to sign or send is an error answer like any other: it releases.
+      if (watch.mayHaveBroadcast()) throw e;
+      return { error: e instanceof Error ? e.message : String(e) } as Res;
+    });
     return { res, mayHaveBroadcast: !!res.txid || watch.mayHaveBroadcast() };
   }
   const dry = dryRunWallet(acct.ctx.wallet);

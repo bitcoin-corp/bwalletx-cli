@@ -28,6 +28,7 @@ import { repairStaleProofs, type RepairResult } from './opns/proofRepair.js';
 import { syncProofs, type SyncResult } from './opns/proofSync.js';
 import { bearerOf, checkToken, comparisonCode, issueToken } from './servePairing.js';
 import { randomBytes } from 'node:crypto';
+import { DEPOSIT_BASKET, FUNDING_BASKET, ONESAT_ASSET_BASKETS } from '@1sat/actions';
 
 /** proven_tx_reqs statuses still waiting for a merkle proof (toolbox TaskCheckForProofs / TaskCheckNoSends). */
 const UNPROVEN = ['callback', 'unmined', 'sending', 'unknown', 'unconfirmed', 'nosend'];
@@ -266,7 +267,7 @@ export function outgoingSats(args: CreateActionArgs, owned: ReadonlySet<string> 
     for (const i of args.inputs) {
       // The wallet's OWN coins named as inputs are not brought in by the caller: counting them would let a
       // site spend the account's balance past the cap with outgoingSats = 0 (18 Oct 2026 review).
-      if (owned.has(i.outpoint)) continue;
+      if (owned.has(normalOutpoint(i.outpoint))) continue;
       const [txid, vout] = i.outpoint.split('.');
       const tx = beef.findTxid(txid)?.tx;
       brought += tx?.outputs[Number(vout)]?.satoshis ?? 0;
@@ -485,10 +486,7 @@ export const localBackend = (w: AgentWallet): ServeWallet => {
   return {
     paired: false,
     call: (m, args, site) => api[m](args, site),
-    owned: async () => {
-      const r = await w.wallet.listOutputs({ basket: 'default', limit: 10_000 }, 'bwalletx-cli');
-      return new Set(r.outputs.map((o) => o.outpoint));
-    },
+    owned: () => ownedOutpoints(w.wallet),
     txStatus: storageTxStatus(w.wallet),
     close: () => w.close(),
   };
@@ -588,9 +586,42 @@ const BSV20_MARK = Buffer.from('"p":"bsv-20"').toString('hex');
 export const hasTokenOutputs = (args: CreateActionArgs) =>
   (args.outputs ?? []).some((o) => typeof o.lockingScript === 'string' && o.lockingScript.toLowerCase().includes(BSV20_MARK));
 
+/** The baskets that hold the account's own value: coins, OpNS names, ordinals, tokens, locks. */
+export const OWNED_BASKETS = [...new Set(['default', DEPOSIT_BASKET, FUNDING_BASKET, ...ONESAT_ASSET_BASKETS])];
+
+/** Every outpoint in OWNED_BASKETS. (Coins alone would let a site name an OpNS name as its "own" input.) */
+export async function ownedOutpoints(w: Pick<WalletInterface, 'listOutputs'>): Promise<Set<string>> {
+  const owned = new Set<string>();
+  for (const basket of OWNED_BASKETS)
+    for (let offset = 0; ; ) {
+      const r = await w.listOutputs({ basket, limit: 10_000, offset }, 'bwalletx-cli');
+      for (const o of r.outputs) owned.add(normalOutpoint(o.outpoint));
+      offset += r.outputs.length;
+      if (!r.outputs.length || offset >= r.totalOutputs) break;
+    }
+  return owned;
+}
+
+/** One spelling per outpoint, so an upper-case txid or "vout 00" can't slip past the owned check. */
+export const normalOutpoint = (op: string) => {
+  const [txid, vout] = String(op).split('.');
+  return `${txid.toLowerCase()}.${Number(vout)}`;
+};
+
 /** Outpoints the site named that are the wallet's own (its tokens, ordinals or coins). */
 export const namedOwnedInputs = (args: CreateActionArgs, owned: ReadonlySet<string>) =>
-  (args.inputs ?? []).map((i) => i.outpoint).filter((op) => owned.has(op));
+  (args.inputs ?? []).map((i) => i.outpoint).filter((op) => owned.has(normalOutpoint(op)));
+
+/**
+ * The protocols whose keys lock the account's own outputs (1Sat names, ordinals, tokens and listings; BRC-29 coins).
+ * A signature under one of them can move an asset in a transaction the wallet never sees.
+ */
+const SPENDING_PROTOCOLS = new Set(['onesat', 'p 1sat', '3241645161d8']);
+export const isSpendingSignature = (call: string, args: unknown) => {
+  if (call !== 'createSignature') return false;
+  const p = (args as { protocolID?: unknown } | null)?.protocolID;
+  return Array.isArray(p) && typeof p[1] === 'string' && SPENDING_PROTOCOLS.has(p[1].trim().toLowerCase());
+};
 export const SERVE_SESSION_BUDGET_USD = 5;
 /** Default most network fee per action: ~100 KB of data at the wallet's 100 sat/kB. A plain payment pays ~50. */
 export const SERVE_MAX_FEE_SATS = 10_000;
@@ -1057,6 +1088,22 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     if (isAuthProtocolCall(call, args) && !singleSite) {
       say(`refused ${host} ${call}: login signatures need serve to allow exactly one site`);
       return send(res, 400, refusal('bwalletx serve: login (BRC-103) signatures are only made when one site is allowed; restart with a single --origin'), origin);
+    }
+    // The other ways a name or token could leave without passing the createAction check below: signing with the keys
+    // that lock them, or dropping one from its basket first (it would then not count as the wallet's own).
+    if (!w.paired && !o.allowTokenTransfers) {
+      if (isSpendingSignature(call, args)) {
+        say(`REFUSED ${host} createSignature: signs with the keys that hold the account's coins, names and tokens`);
+        return send(res, 400, refusal("bWalletX agent refused: this signature could move coins, names or tokens, which the spending caps cannot value; restart serve with --allow-token-transfers to permit it"), origin);
+      }
+      if (call === 'relinquishOutput') {
+        const owned = w.owned ? await w.owned().catch(() => null) : new Set<string>();
+        if (!owned) return send(res, 503, refusal('bwalletx serve: could not read the wallet to check that output; try again'), origin);
+        if (owned.has(normalOutpoint(String((args as { output?: unknown }).output)))) {
+          say(`REFUSED ${host} relinquishOutput: it is one of the account's own coins, names or tokens`);
+          return send(res, 400, refusal("bWalletX agent refused: a site can't drop the account's own coins, names or tokens; restart serve with --allow-token-transfers to permit it"), origin);
+        }
+      }
     }
     if (call === 'createAction') {
       const a = args as unknown as CreateActionArgs;
