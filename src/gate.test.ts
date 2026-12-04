@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { evaluateGate, gateAction, rateLimited, RATE_LIMIT_PER_HOUR, type GateInput } from './gate';
+import { evaluateGate, gateAction, isSpendEntry, rateLimited, RATE_LIMIT_PER_HOUR, type GateInput } from './gate';
 import { exampleStrategy, PAPER_START_USD, type AgentLogEntry, type Loaded, type StrategyRules } from './strategy';
 import { getPaper, readLog, setAllStopped, setLoaded, writeConfig, type AccountConfig } from './store';
 
@@ -105,5 +105,20 @@ describe('gateAction with stored state', () => {
     setAllStopped(false);
     expect(readLog('t').map((e) => e.action)).toEqual(['paper-buy', 'paper-buy', 'refused', 'refused']);
     expect(gateAction('nobody', { kind: 'buy', token: 'ABC', usd: 1 }, {}, NOW).ok).toBe(false);
+  });
+});
+
+describe('list-cancel is not a spend', () => {
+  const NOW2 = Date.parse('2026-12-04T12:00:00Z');
+  const e = (action: string) => ({ at: NOW2 - 1000, action, detail: 'x', usd: 0 }) as AgentLogEntry;
+  test('isSpendEntry: list counts, list-cancel does not', () => {
+    expect(isSpendEntry(e('list'))).toBe(true);
+    expect(isSpendEntry(e('list-cancel'))).toBe(false);
+    expect(isSpendEntry(e('opns-unlist'))).toBe(true);
+  });
+  test('a relist that cancelled many listings does not hit the hourly rate limit', () => {
+    const cancels = Array.from({ length: RATE_LIMIT_PER_HOUR + 5 }, () => e('list-cancel'));
+    expect(rateLimited(cancels, NOW2)).toBe(false);
+    expect(rateLimited(Array.from({ length: RATE_LIMIT_PER_HOUR }, () => e('list')), NOW2)).toBe(true);
   });
 });

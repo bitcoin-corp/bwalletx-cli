@@ -12,7 +12,7 @@ import { createRequire } from 'node:module';
 const dir = mkdtempSync(join(tmpdir(), 'bwx-review-'));
 process.env.BWALLETX_HOME = dir;
 const { writeConfig, readLog } = await import('./store');
-const { serve, storageTxStatus } = await import('./brc100');
+const { serve, storageTxStatus, ownedOutpoints } = await import('./brc100');
 const { issueToken } = await import('./servePairing');
 const require = createRequire(import.meta.url);
 const sdk = require('@bsv/sdk');
@@ -123,6 +123,14 @@ const balance = async (wallet: any) => ((await wallet.listOutputs({ basket: 'def
 const blob = (bytes: number) => '006a4e' + Buffer.from(Uint32Array.of(bytes).buffer).toString('hex') + 'ab'.repeat(bytes);
 
 describe('serve over the real toolbox', () => {
+  it("every asset basket can be listed, and a name in the opns basket counts as the wallet's own", async () => {
+    const s = await setup();
+    const made = (await s.wallet.createAction({ description: 'keep a name', outputs: [{ lockingScript: dest, satoshis: 1, outputDescription: 'a name', basket: 'opns', tags: ['name:alice'] }], options: { acceptDelayedBroadcast: true, randomizeOutputs: false } })) as { txid: string };
+    const owned = await ownedOutpoints(s.wallet);
+    expect(owned.has(`${made.txid}.0`)).toBe(true);
+    expect(owned.size).toBeGreaterThan(1); // and its coins
+  });
+
   it('a noSend build is returned, held (nosend in the wallet) and never relayed', async () => {
     const s = await setup();
     const r = await s.post('createAction', pay(1000, { noSend: true }));

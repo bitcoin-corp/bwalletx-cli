@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Daily cap
+
+- **`serve` protects names and tokens, not just coins.** Without `--allow-token-transfers` a site can no longer spend
+  an OpNS name, ordinal, token or lock by naming it as an input, ask for a signature under the keys that hold them
+  (protocols `onesat`, `p 1sat`, BRC-29 and Mandala), or drop one of the account's own outputs with `relinquishOutput`.
+- **`opns mint` checks the gate before it starts.** Paper mode never mints; a loaded strategy, the owner's approval of
+  it and the rate limit apply. The run's spending is still limited by `--budget`, not by the daily cap.
+- **Spends reserve their dollars before signing.** Store buys and `buy-listing` now reserve the amount against the
+  daily cap before anything is signed, so two requests at once can't both pass it. A spend that may have gone out
+  stays counted even if the process stops half way; one that didn't is released.
+- **OpNS name transfers go through the gate.** `opns sweep`, `opns send` and `opns unlist` treat each name as a send
+  valued at its listing tier: the kill switch, daily cap, approval threshold, rate limit and strategy rules apply.
+  Moving many names may need the cap raised for the run (owner PIN). A name whose name tag can't be read is valued
+  at the top tier ($500), never the cheapest.
+- **Listing below value counts against the cap.** `list` / MCP `list_for_sale` used to be a $0 action, so an agent
+  could list a $500 name for 1 sat and have someone else buy it. Now the shortfall (an OpNS name below its tier,
+  BSV-21 tokens below what buying as many would cost on the order book) is reserved against the daily cap and
+  approval threshold like a send. The book is walked from the cheapest listing up for the number of tokens listed,
+  so one dust listing can't drag the value down. Listings made by this wallet or any account in this CLI's config
+  are left out. Ordinals, and more tokens than the book holds (none listed, or past 2,000 rows), have no known value,
+  so listing them needs the owner PIN at a terminal (refused under MCP).
+- **An error after broadcast stays counted.** A buy, listing or name send whose builder answers with an error is
+  released only if the wallet was never asked to sign or send; otherwise it is counted as `failed`.
+
 ## 0.6.4
 
 ### Pairing (needed before 30 Nov 2026)

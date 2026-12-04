@@ -1,7 +1,7 @@
 // Copied from the app (src/mobile/agents/strategy.test.ts): the pure strategy tests, bun:test → vitest.
 // The app's localStorage gate tests are re-done against the CLI's gate in gate.test.ts.
 import { describe, expect, test } from 'vitest';
-import { checkRules, exampleStrategy, paperFill, parseStrategy, STRATEGY_FORMAT, type RuleState, type StrategyRules } from './strategy';
+import { checkRules, exampleStrategy, paperFill, parseStrategy, spendAllowed, STRATEGY_FORMAT, type RuleState, type StrategyRules } from './strategy';
 
 const NOW = Date.UTC(2026, 9, 4, 12);
 const st = (p: Partial<RuleState> = {}): RuleState => ({ spentTodayUsd: 0, spentTotalUsd: 0, ...p });
@@ -84,5 +84,21 @@ describe('tickers', () => {
     const id = 'a'.repeat(64) + '_0';
     expect(checkRules(rules(), { kind: 'buy', token: id, ticker: 'B0ASEX', usd: 1 }, st()).ok).toBe(true);
     expect(checkRules(rules(), { kind: 'buy', token: id, ticker: 'FAKE', usd: 1 }, st()).ok).toBe(false);
+  });
+});
+
+describe('daily cap: unset means no cap', () => {
+  const NOW = Date.parse('2026-12-04T12:00:00Z');
+  const acct = (dailyCapUsd: number | null | undefined) =>
+    ({ identityAddress: '1x', labels: [], stopped: false, dailyCapUsd, createdAt: 0 }) as unknown as Parameters<typeof spendAllowed>[0];
+  const spent = [{ at: NOW - 1000, action: 'send', detail: 'x', usd: 40 }];
+  test('null and undefined both mean no cap, explicitly (no NaN arithmetic)', () => {
+    expect(spendAllowed(acct(null), false, spent, 1e6, NOW).ok).toBe(true);
+    expect(spendAllowed(acct(undefined), false, spent, 1e6, NOW).ok).toBe(true);
+  });
+  test('a set cap still applies, including 0', () => {
+    expect(spendAllowed(acct(50), false, spent, 11, NOW).ok).toBe(false);
+    expect(spendAllowed(acct(50), false, spent, 10, NOW).ok).toBe(true);
+    expect(spendAllowed(acct(0), false, [], 0.01, NOW).ok).toBe(false);
   });
 });
