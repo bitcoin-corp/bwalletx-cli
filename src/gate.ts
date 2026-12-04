@@ -39,7 +39,9 @@ export { RATE_LIMIT_PER_HOUR };
 const HOUR = 3_600_000;
 
 /** Log actions that count toward the rate limit (attempted or done spends, live or paper). */
-export const isSpendEntry = (e: AgentLogEntry) => /^(send|buy|sell|list|failed|paper-|reserved|opns-(send|sweep|unlist)$)/.test(e.action);
+// 'list-cancel' (taking a listing down, e.g. during an OpNS relist) moves no value: it is not a spend, so it must not
+// count toward the hourly rate limit or the day's spending.
+export const isSpendEntry = (e: AgentLogEntry) => /^(send|buy|sell|list(?!-cancel)|failed|paper-|reserved|opns-(send|sweep|unlist)$)/.test(e.action);
 
 export const rateLimited = (log: AgentLogEntry[], now: number, limit = RATE_LIMIT_PER_HOUR) =>
   log.filter((e) => e.at > now - HOUR && e.at <= now && isSpendEntry(e)).length >= limit;

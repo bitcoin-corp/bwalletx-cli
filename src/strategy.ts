@@ -51,7 +51,9 @@ export const spendAllowed = (
   if (!account) return { ok: false, reason: 'Not an agent account' };
   if (stopAll) return { ok: false, reason: 'All agents are stopped' };
   if (account.stopped) return { ok: false, reason: 'This agent account is stopped' };
-  if (account.dailyCapUsd !== null) {
+  // Unset (null or undefined, e.g. an account written before caps existed) means NO daily cap. `!= null` says so
+  // explicitly; `!== null` let undefined through to NaN arithmetic, which only passed because NaN compares false.
+  if (account.dailyCapUsd != null) {
     const left = account.dailyCapUsd - spentToday(log, now);
     if (usd > left + 1e-9) return { ok: false, reason: `Over today's cap ($${Math.max(0, left).toFixed(2)} left of $${account.dailyCapUsd})` };
   }
