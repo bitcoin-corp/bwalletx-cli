@@ -1,3 +1,4 @@
+import type { ActionRequest } from './strategy';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { OrdLockV2 } from '@1sat/templates';
 import { BSV21_BASKET, OPNS_BASKET, ORDINALS_BASKET, buildBsv21CustomInstructions } from '@1sat/actions';
@@ -91,7 +92,8 @@ const builder = (shape: (input: Record<string, unknown>) => CreateActionArgs) =>
     }
   });
 
-function setup(baskets: Baskets, over: Partial<SellDeps> = {}) {
+type Gate = (name: string, a: ActionRequest) => { ok: true; paper: boolean } | { ok: false; reason: string };
+function setup(baskets: Baskets, over: Partial<SellDeps> & { gate?: Gate } = {}) {
   const wallet = fakeWallet(baskets);
   let records: TokenRecord[] = [];
   const calls = {
@@ -142,7 +144,6 @@ function setup(baskets: Baskets, over: Partial<SellDeps> = {}) {
     tokenListings: async () => ({ listings: [], raw: 0 }),
     ourListings: () => ({ outpoints: new Set<string>(), sellers: new Set<string>() }),
     ownerApprove: calls.ownerApprove,
-    gate: calls.gate,
     stopped: () => false,
     log: calls.log,
     records: { load: () => records, save: (_n, r) => void (records = r) },

@@ -39,7 +39,7 @@ import {
 } from '@1sat/actions';
 import { LockingScript, P2PKH, PublicKey, Transaction, type CreateActionArgs, type CreateActionOutput, type Script, type WalletInterface, type WalletOutput } from '@bsv/sdk';
 import { MARKET_FEE_ADDRESS, MARKET_FEE_RATE, marketFeeSats } from './buy.js';
-import { gateAction, reserveSpend, watchBroadcast, type Reserved } from './gate.js';
+import { reserveSpend, watchBroadcast, type Reserved } from './gate.js';
 import { bsvUsd, listings as marketListings, outpointUnspent, overlayFee, type Listing } from './market.js';
 import { nameValueUsd } from './opns/opnsOutputs.js';
 import { allStopped, appendLog, home, readConfig, readJsonFile, writeJsonFile } from './store.js';
@@ -200,8 +200,7 @@ export type SellDeps = {
   ourListings: () => OurListings;
   /** Owner approval at a terminal (ownerGate.ts requireOwner): throws when it can't be given. */
   ownerApprove: (what: string) => Promise<void>;
-  gate: (name: string, a: ActionRequest) => { ok: true; paper: boolean } | { ok: false; reason: string };
-  /** Buys: gate + reserve the dollars before signing (gate.ts reserveSpend); settled or released after. */
+  /** Gate + reserve before signing (gate.ts reserveSpend); settled or released after. */
   reserve: (name: string, a: ActionRequest) => Promise<Reserved>;
   stopped: () => boolean;
   log: (name: string, e: AgentLogEntry) => void;
@@ -311,7 +310,6 @@ const defaultDeps = (): SellDeps => ({
     const { requireOwner } = await import('./ownerGate.js');
     await requireOwner(what);
   },
-  gate: (name, a) => gateAction(name, a),
   reserve: (name, a) => reserveSpend(name, a),
   stopped: allStopped,
   log: appendLog,
@@ -390,13 +388,6 @@ async function findOwned(ctx: OneSatContext, outpoint: string): Promise<Owned | 
   }
   return null;
 }
-
-const refuseSpend = (d: SellDeps, name: string, a: ActionRequest): string | null => {
-  const g = d.gate(name, a);
-  if (!g.ok) return `Refused: ${g.reason}`;
-  if (g.paper) return 'Paper mode: nothing is signed (load the strategy --live, or unload it)';
-  return null;
-};
 
 // ---------------------------------------------------------------- list
 
@@ -531,18 +522,17 @@ export async function listForSale(o: ListOpts): Promise<SellResult> {
 }
 
 function listingVout(tx: number[], tokenId: string): number {
-  let parsed: Transaction;
+  const find = (parsed: Transaction) => Math.max(0, parsed.outputs.findIndex((x) => decodeAnyListing(x.lockingScript)?.token?.id === tokenId));
+  // Never throws: the listing is already out, and its log entry comes after this.
   try {
-    parsed = Transaction.fromAtomicBEEF(tx);
+    return find(Transaction.fromAtomicBEEF(tx));
   } catch {
     try {
-      parsed = Transaction.fromBinary(tx);
+      return find(Transaction.fromBinary(tx));
     } catch {
       return 0;
     }
   }
-  const i = parsed.outputs.findIndex((x) => decodeAnyListing(x.lockingScript)?.token?.id === tokenId);
-  return i < 0 ? 0 : i;
 }
 
 // ---------------------------------------------------------------- unlist
@@ -559,7 +549,7 @@ export async function unlist(o: UnlistOpts): Promise<SellResult> {
     const own = await findOwned(acct.ctx, op.dot);
     const rec = d.records.load(acct.name).find((r) => sameOutpoint(r.outpoint, op.us));
     let what: string;
-    let run: () => Promise<{ res: Res; built?: BuiltTx }>;
+    let run: () => Promise<{ res: Res; built?: BuiltTx; mayHaveBroadcast?: boolean }>;
     if (own?.listed) {
       what = own.kind === 'token' ? `${fromRaw(own.token.amt, own.token.dec)} ${own.token.sym ?? own.token.id}` : `${own.kind === 'opns' ? 'OpNS name' : 'ordinal'} ${op.us}`;
       const exec = own.kind === 'token' ? d.actions.cancelTokenListing : own.kind === 'opns' ? d.actions.cancelOpnsListing : d.actions.cancelOrdinalListing;
@@ -576,17 +566,28 @@ export async function unlist(o: UnlistOpts): Promise<SellResult> {
       const { built } = await run();
       return { ok: true, dryRun: true, built, text: `Dry run: unlist ${what} (${op.us}) from ${acct.name}. Built the cancel (${built!.inputs} input(s), ${built!.outputs.length} output(s)); nothing signed, nothing broadcast.` };
     }
-    // A cancel only pays the network (and overlay) fee: gated as a $0 list action (kill switch, rate limit).
-    const refused = refuseSpend(d, acct.name, { kind: 'list', token: own?.token?.id ?? rec?.tokenId ?? 'ordinal', usd: 0 });
-    if (refused) return { ok: false, text: refused };
-    if (o.confirm && !(await o.confirm(`Cancel the listing of ${what} (${op.us}) and return it to ${acct.name}?`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
-    const { res } = await run();
-    const txid = txidFromResult(res, 'Cancel');
-    await acct.sendWaiting();
-    if (rec) d.records.save(acct.name, d.records.load(acct.name).filter((r) => !sameOutpoint(r.outpoint, op.us)));
-    const text = `Unlisted ${what} (${op.us})`;
-    d.log(acct.name, { at: Date.now(), action: 'list-cancel', detail: text, usd: 0, txid });
-    return { ok: true, text, txid, outpoint: op.us };
+    // A cancel only pays the network (and overlay) fee: gated as a $0 list action (kill switch, rate limit), and
+    // reserved so cancels run at once can't all slip under the rate limit.
+    const g = await d.reserve(acct.name, { kind: 'list', token: own?.token?.id ?? rec?.tokenId ?? 'ordinal', usd: 0 });
+    if (!g.ok) return { ok: false, text: `Refused: ${g.reason}` };
+    if (g.paper) return { ok: false, text: 'Paper mode: nothing is signed (load the strategy --live, or unload it)' };
+    let state: 'idle' | 'signing' | 'done' = 'idle';
+    try {
+      if (o.confirm && !(await o.confirm(`Cancel the listing of ${what} (${op.us}) and return it to ${acct.name}?`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
+      state = 'signing';
+      const { res, mayHaveBroadcast } = await run();
+      if ((res.error || !res.txid) && !mayHaveBroadcast) state = 'idle';
+      const txid = txidFromResult(res, 'Cancel');
+      const text = `Unlisted ${what} (${op.us})`;
+      state = 'done';
+      g.settle({ at: Date.now(), action: 'list-cancel', detail: text, usd: 0, txid });
+      await acct.sendWaiting();
+      if (rec) d.records.save(acct.name, d.records.load(acct.name).filter((r) => !sameOutpoint(r.outpoint, op.us)));
+      return { ok: true, text, txid, outpoint: op.us };
+    } finally {
+      if (state === 'signing') g.settle({ at: Date.now(), action: 'failed', detail: `Cancel of ${what} ${op.us} interrupted (may have been broadcast)`, usd: 0 });
+      else if (state === 'idle') g.release();
+    }
   } finally {
     await acct.close();
   }

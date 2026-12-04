@@ -174,8 +174,9 @@ describe('serve keeps the account\'s names and tokens, not only its coins (PR #3
     const sign = (name: string) => ({ protocolID: [0, name], keyID: '1sat 0', counterparty: 'self', data: [1] });
     const drop = { basket: 'opns', output: mine };
     const { post, calls } = await setup(['shop.example'], { owned: new Set([mine]) });
-    for (const name of ['onesat', ' OneSat ', 'p 1sat', '3241645161d8']) expect((await post('createSignature', sign(name))).status).toBe(400);
+    for (const name of ['onesat', ' OneSat ', 'p 1sat', '3241645161d8', `mandala ${'aa'.repeat(32)} 0`, 'mandala deploy']) expect((await post('createSignature', sign(name))).status).toBe(400);
     expect((await post('relinquishOutput', drop)).status).toBe(400);
+    expect((await post('relinquishOutput', { basket: `mandala ${'aa'.repeat(32)} 0`, output: 'ff'.repeat(32) + '.1' })).status).toBe(400);
     expect(calls).toEqual([]);
     expect((await post('createSignature', sign('my app sig'))).status).toBe(200);
     expect((await post('relinquishOutput', { basket: 'site', output: 'ff'.repeat(32) + '.0' })).status).toBe(200);

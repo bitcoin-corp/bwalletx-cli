@@ -163,7 +163,7 @@ find it the same way they find BSV Desktop. Built on `@bsv/wallet-toolbox`; keys
   worth. So a `createAction` with a BSV-20/21 inscribed output, or one that names the wallet's own outputs
   (coins, OpNS names, ordinals, tokens, locks) as inputs, is refused unless serve runs with
   `--allow-token-transfers`. So are a `createSignature` under the keys that hold them (protocols `onesat`,
-  `p 1sat` and BRC-29) and a `relinquishOutput` of one of them. With that flag the caps still count the
+  `p 1sat`, BRC-29 and Mandala) and a `relinquishOutput` of one of them. With that flag the caps still count the
   sats, but not what the tokens or ordinals are worth (see "Not covered by the USD cap" below).
 - Paired accounts can't serve: their keys stay on the phone.
 

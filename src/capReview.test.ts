@@ -48,7 +48,7 @@ vi.mock('@1sat/actions', async (orig) => ({
 const { gateAction, reserveSpend } = await import('./gate');
 const store = await import('./store');
 const { mintGate, nameMove, opnsMint, opnsSend, opnsSweep } = await import('./opns/headless');
-const { buyListing, listForSale, setSellDeps } = await import('./sell');
+const { buyListing, listForSale, setSellDeps, unlist } = await import('./sell');
 
 const acct = (p: Partial<import('./store').AccountConfig> = {}): import('./store').AccountConfig => ({
   name: 't', identityAddress: '1Id', payAddress: '1Pay', ordAddress: '1Ord', dailyCapUsd: 3, stopped: false, importedAt: 1, ...p,
@@ -139,6 +139,23 @@ process.stdin.resume();
       config();
       expect((await Promise.all(order.map((f) => f()))).filter(Boolean)).toHaveLength(1);
     }
+  });
+
+  test('two cancels at once cannot both take the last place under the rate limit', async () => {
+    config({ ratePerHour: 1 });
+    const listed = { outpoint: `${'ab'.repeat(32)}.2`, satoshis: 1, spendable: true, tags: ['id:n1', 'name:alice', 'ordlock:v2'] };
+    const execute = vi.fn(async () => ({ txid: 'cd'.repeat(32) }));
+    setSellDeps({
+      open: async () => ({ name: 't', ctx: { wallet: { listOutputs: async (a: { basket: string }) => ({ outputs: a.basket === 'opns' ? [listed] : [] }) } as never, chain: 'main', isBaseWallet: true }, sendWaiting: async () => undefined, close: async () => undefined }),
+      reserve: (n, a) => reserveSpend(n, a),
+      stopped: () => false,
+      records: { load: () => [], save: () => undefined },
+      actions: { cancelOpnsListing: { execute } } as never,
+    });
+    const both = await Promise.all([1, 2].map(() => unlist({ outpoint: `${'ab'.repeat(32)}_2` })));
+    expect(both.filter((r) => r.ok)).toHaveLength(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(store.readReservations('t')).toEqual([]);
   });
 
   test('two name moves at once: one passes', async () => {

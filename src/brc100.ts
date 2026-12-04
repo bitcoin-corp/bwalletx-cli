@@ -613,15 +613,20 @@ export const namedOwnedInputs = (args: CreateActionArgs, owned: ReadonlySet<stri
   (args.inputs ?? []).map((i) => i.outpoint).filter((op) => owned.has(normalOutpoint(op)));
 
 /**
- * The protocols whose keys lock the account's own outputs (1Sat names, ordinals, tokens and listings; BRC-29 coins).
+ * The protocols whose keys lock the account's own outputs (1Sat names, ordinals, tokens, listings and locks; BRC-29
+ * coins), with isMandala below.
  * A signature under one of them can move an asset in a transaction the wallet never sees.
  */
 const SPENDING_PROTOCOLS = new Set(['onesat', 'p 1sat', '3241645161d8']);
 export const isSpendingSignature = (call: string, args: unknown) => {
   if (call !== 'createSignature') return false;
   const p = (args as { protocolID?: unknown } | null)?.protocolID;
-  return Array.isArray(p) && typeof p[1] === 'string' && SPENDING_PROTOCOLS.has(p[1].trim().toLowerCase());
+  if (!Array.isArray(p) || typeof p[1] !== 'string') return false;
+  const name = p[1].trim().toLowerCase();
+  return SPENDING_PROTOCOLS.has(name) || isMandala(name);
 };
+/** Mandala tokens: each has its own key protocol and basket, both named "mandala <txid> <vout>". */
+const isMandala = (name: unknown) => typeof name === 'string' && name.trim().toLowerCase().startsWith('mandala ');
 export const SERVE_SESSION_BUDGET_USD = 5;
 /** Default most network fee per action: ~100 KB of data at the wallet's 100 sat/kB. A plain payment pays ~50. */
 export const SERVE_MAX_FEE_SATS = 10_000;
@@ -1099,7 +1104,9 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       if (call === 'relinquishOutput') {
         const owned = w.owned ? await w.owned().catch(() => null) : new Set<string>();
         if (!owned) return send(res, 503, refusal('bwalletx serve: could not read the wallet to check that output; try again'), origin);
-        if (owned.has(normalOutpoint(String((args as { output?: unknown }).output)))) {
+        const { basket, output } = args as { basket?: unknown; output?: unknown };
+        // Mandala baskets are one per token, so they are known by name rather than listed.
+        if (isMandala(basket) || owned.has(normalOutpoint(String(output)))) {
           say(`REFUSED ${host} relinquishOutput: it is one of the account's own coins, names or tokens`);
           return send(res, 400, refusal("bWalletX agent refused: a site can't drop the account's own coins, names or tokens; restart serve with --allow-token-transfers to permit it"), origin);
         }
