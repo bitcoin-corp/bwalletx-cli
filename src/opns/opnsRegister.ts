@@ -18,6 +18,7 @@ import {
   type MintStepResult,
 } from './opnsMint.js';
 import type { OpnsTree } from './opnsTree.js';
+import { isStoredInputRejection, StoredNodeRowError, type NodeRowFix } from './nodeRow.js';
 
 /**
  * Register a brand-new OpNS name: mine it character by character on-device, one mint
@@ -78,6 +79,8 @@ export type RegisterDeps = {
   lockTo?: (newDomain: string) => string | undefined;
   /** CLI: one-line notes about what the minter is doing (ghost nodes dropped, …). */
   log?: (msg: string) => void;
+  /** CLI: repair the wallet's own stored row for a node after createAction refused it (see nodeRow.ts). */
+  fixNodeRow?: (node: LoadedNode) => Promise<NodeRowFix[]>;
   now?: () => number;
 };
 
@@ -113,7 +116,17 @@ export const liveIndexed = async (
   indexed: MineNode,
 ): Promise<(MineNode & { beef?: number[] }) | null> => {
   const head = await followForward(deps.fetch, indexed.outpoint, 8);
-  if (head === indexed.outpoint) return deps.tree?.isSpent(head) ? null : indexed;
+  if (head === indexed.outpoint) {
+    const tree = deps.tree;
+    if (!tree?.isSpent(head)) return indexed;
+    // 24 Oct 2026: "hej"/"hek" waited 90 min and more on "catching up" because the cache marked the live "he" node
+    // spent by a mint that never reached the chain. An old mark on an outpoint WhatsOnChain calls unspent is stale.
+    const at = tree.spentAt(head) ?? Date.now();
+    if (Date.now() - at < GHOST_MS || !(await outpointUnspent(deps.fetch, head))) return null;
+    tree.unmarkSpent(head);
+    deps.log?.(`Node "${indexed.domain}" (${head.slice(0, 12)}…) is unspent on-chain: clearing our stale spent mark`);
+    return indexed;
+  }
   try {
     const node = await (deps.load ?? loadNode)(deps.ctx, head);
     if (node.state.domain !== indexed.domain) return null;
@@ -225,6 +238,13 @@ export const findChildBackwards = async (
 export const isUnknownTx = (msg: string) => /must be valid transaction|unknown tx|not found|404/i.test(msg);
 /** A cached node older than this that the chain doesn't know is a ghost, not lag. */
 export const GHOST_MS = 30 * 60_000;
+
+/** True only on a clear 404 from WhatsOnChain's spent lookup (unspent); errors and 429s are "don't know". */
+export const outpointUnspent = async (f: Fetch, outpoint: string) => {
+  const [txid, vout] = outpoint.split(/[._]/);
+  const r = await f(`${WOC}/tx/${txid}/${vout}/spent`).catch(() => null);
+  return r?.status === 404;
+};
 
 /** True only on a clear 404 from WhatsOnChain (a 429 / network error is "don't know", never "ghost"). */
 export const txMissing = async (f: Fetch, txid: string) => {
@@ -363,10 +383,35 @@ export const mineName = async (
 
     onProgress({ phase: 'broadcasting', domain, charIndex, charsTotal: totalChars, tried: 0, rate: 0, etaSeconds: 0 });
     let step: MintStepResult;
+    const lockTo = deps.lockTo?.(domain + String.fromCharCode(char));
     try {
-      step = await mint(deps.ctx, node, char, nonce, hash, deps.lockTo?.(domain + String.fromCharCode(char)));
+      try {
+        step = await mint(deps.ctx, node, char, nonce, hash, lockTo);
+      } catch (e) {
+        // The wallet refused its OWN stored row for the node (24 Nov 2026, "he*"): not a spend, not the chain lagging.
+        // Repair the row and try the same mint once more (the PoW is still good for this node).
+        if (!isStoredInputRejection(e)) throw e;
+        const fixed = deps.fixNodeRow ? await deps.fixNodeRow(node).catch(() => [] as NodeRowFix[]) : [];
+        deps.log?.(
+          `Wallet refused name-tree node ${node.outpoint}: ${e instanceof Error ? e.message : String(e)}` +
+            (fixed.includes('spent')
+              ? ' (spent on chain)'
+              : fixed.length
+                ? ` (repaired its stored row: ${fixed.join(', ')}; retrying)`
+                : ''),
+        );
+        // Spent on chain: a real double spend after all, handled below like any other.
+        if (fixed.includes('spent')) throw new Error(`Name-tree node ${node.outpoint} is already spent on chain`);
+        if (!fixed.length) throw new StoredNodeRowError(node.outpoint, e);
+        try {
+          step = await mint(deps.ctx, node, char, nonce, hash, lockTo);
+        } catch (e2) {
+          if (isStoredInputRejection(e2)) throw new StoredNodeRowError(node.outpoint, e2);
+          throw e2;
+        }
+      }
     } catch (e) {
-      if (!isDoubleSpend(e)) throw e;
+      if (e instanceof StoredNodeRowError || !isDoubleSpend(e)) throw e;
       // That node is gone (spent by someone, maybe our own unconfirmed mint): never try it again.
       tree?.markSpent(node.outpoint);
       if (await isTaken(deps.fetch, name)) throw new NameTakenError(name);

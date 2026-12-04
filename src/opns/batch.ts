@@ -50,7 +50,7 @@ export const parseNameList = (text: string): ParsedList => {
 /**
  * Valuable names first (owner, 13 Oct 2026: the full job takes ~11 days, so the best names must exist on day one):
  * by `rank` (vault and gift 0, then the lists in the order given), alphabetical within a rank so every prefix
- * comes before the names that extend it (b0as < b0ase < b0asex). No rank = alphabetical only.
+ * comes before the names that extend it (abc < abcd < abcde). No rank = alphabetical only.
  */
 export const orderForMinting = (names: string[], rank?: ReadonlyMap<string, number>): string[] => {
   const r = (n: string) => rank?.get(n) ?? Number.MAX_SAFE_INTEGER;
@@ -299,7 +299,7 @@ export const isRetryableListError = (msg: string) =>
 // "must be valid transaction on chain" / "not found": a parent we just broadcast has not reached that provider yet
 // (13 Oct 2026: it stopped the run on bitcoin3d although the txid was on chain minutes later).
 export const isTransient = (msg: string) =>
-  /fetch failed|timeout|timed out|ECONN|ENOTFOUND|EAI_AGAIN|socket|429|50[234]|must be valid transaction|not found|unknown tx|bad gateway|unavailable|rate limit|still catching up/i.test(
+  /fetch failed|timeout|timed out|ECONN|ENOTFOUND|EAI_AGAIN|socket|\b(?:429|50[234])\b|must be valid transaction|not found|unknown tx|bad gateway|unavailable|rate limit|still catching up/i.test(
     msg,
   );
 
