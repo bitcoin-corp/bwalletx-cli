@@ -598,7 +598,9 @@ export const SERVE_MAX_FEE_SATS = 10_000;
 /**
  * BRC-103/104 mutual-auth signatures and nonces. Keys are derived per counterparty, not per site, so an
  * allowed site could ask for a login signature addressed to ANOTHER site's server and relay it. Those are
- * only signed when serve allows a single origin, so the requester is the only site the login can be for.
+ * only signed when serve allows a single origin, which stops one allowed site using another's login.
+ * It does NOT stop that single site naming some other server as counterparty: the signed bytes are nonces,
+ * with no origin to check (open, see the 4 Dec 2026 review).
  */
 const AUTH_PROTOCOLS = new Set(['auth message signature', 'server hmac']);
 export const isAuthProtocolCall = (call: string, args: unknown) => {
@@ -619,9 +621,11 @@ export const isSignInCall = (call: string, args: unknown) => {
   return Array.isArray(p) && typeof p[1] === 'string' && SIGN_IN_PROTOCOLS.has(p[1].trim().toLowerCase());
 };
 
+/** The web origin of `v`, or null. A bare "localhost:3000" parses as a URL with an opaque origin: that is none. */
 const originOf = (v: string) => {
   try {
-    return new URL(v).origin.toLowerCase();
+    const u = new URL(v);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.origin.toLowerCase() : null;
   } catch {
     return null;
   }
@@ -643,7 +647,12 @@ export const signInBindingRefusal = (args: unknown, requestOrigin: string): stri
   const want = originOf(requestOrigin);
   if (!want) return 'the requesting site has no origin';
   const wantHost = new URL(want).host;
-  const origins = [...text.matchAll(/^\s*origin:\s*(\S+)\s*$/gim)].map((m) => originOf(m[1]));
+  // Every "Origin" line counts, and must be exactly the origin: one with anything else on it is refused, never skipped
+  // (a lenient reader on the other side might still take it). Split first: a multiline regex over \s* is quadratic.
+  const origins = text.split(/[\n\r\u2028\u2029]/).flatMap((line) => {
+    const m = /^origin\s*:(.*)$/i.exec(line.trim());
+    return m ? [m[1].trim().toLowerCase().replace(/\/$/, '')] : [];
+  });
   const hosts = [...text.matchAll(/\bsign ?in to (\S+)/gi)].map((m) => m[1].toLowerCase());
   if (!origins.length) return `the sign-in text does not name ${want}`;
   if (origins.some((o) => o !== want) || hosts.some((h) => h !== wantHost))
