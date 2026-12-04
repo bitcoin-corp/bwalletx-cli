@@ -161,7 +161,9 @@ find it the same way they find BSV Desktop. Built on `@bsv/wallet-toolbox`; keys
   `--budget-usd` (default $5).
 - **Tokens**: the caps value satoshis only, and a BSV-21 token output is 1 sat however much the token is
   worth. So a `createAction` with a BSV-20/21 inscribed output, or one that names the wallet's own outputs
-  as inputs, is refused unless serve runs with `--allow-token-transfers`. With that flag the caps still count the
+  (coins, OpNS names, ordinals, tokens, locks) as inputs, is refused unless serve runs with
+  `--allow-token-transfers`. So are a `createSignature` under the keys that hold them (protocols `onesat`,
+  `p 1sat` and BRC-29) and a `relinquishOutput` of one of them. With that flag the caps still count the
   sats, but not what the tokens or ordinals are worth (see "Not covered by the USD cap" below).
 - Paired accounts can't serve: their keys stay on the phone.
 
@@ -245,7 +247,8 @@ was never asked to sign or send.
 
 - `serve --allow-token-transfers`: sites may move BSV-21 tokens and ordinals; only their sats count.
 - `opns mint --to <address>`: vault and gift names are locked straight to that address as they are mined; only the
-  mint fees count (against `--budget`), not the names' value.
+  mint fees count (against `--budget`), not the names' value. A mint still checks the kill switch, paper mode,
+  any loaded strategy and the rate limit before it starts.
 
 Listings with no known value are covered differently: listing an ordinal, or more BSV-21 tokens than others list,
 needs the owner PIN at an interactive terminal, every time. Under MCP (`list_for_sale`), without a TTY, or in an
