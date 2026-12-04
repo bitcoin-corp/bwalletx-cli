@@ -8,11 +8,13 @@
  * wallet (BSV Desktop / Metanet), so any such site can use the agent account. Guard rails:
  *   - only origins on the allowlist get an answer;
  *   - every createAction passes the same gate as `send` (kill switch, daily cap, rate limit,
- *     loaded strategy) for the BSV it would take out of the account;
+ *     loaded strategy) for the BSV it would take out of the account, network fee included (local
+ *     mode builds noSend first, prices the signed tx, then sends it);
+ *   - a site can only send, chain on or abort the noSend builds it made in this serve session;
  *   - every call that spends or signs is logged to ~/.bwalletx/log/<account>.jsonl.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import type { CreateActionArgs, WalletInterface } from '@bsv/sdk';
@@ -293,6 +295,137 @@ export async function relayToArc(result: unknown, url = 'https://arc.gorillapool
   await fetch(`${url}/v1/tx`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rawTx }), signal: AbortSignal.timeout(15_000) });
 }
 
+type SendWithResult = { txid?: unknown; status?: unknown };
+type ActionResult = { txid?: string; tx?: number[]; sendWithResults?: SendWithResult[]; signableTransaction?: { reference?: string } };
+
+/**
+ * Which txids serve may hand to ARC after a createAction/signAction, given what the wallet did.
+ *
+ * Only what the wallet itself shared with the network: the toolbox lists exactly those in sendWithResults (the new
+ * tx unless it was built noSend, plus every txid named in options.sendWith), with status 'failed' for any it
+ * refused. A noSend build is never relayed itself, whatever the result says: the app asked for it to be held
+ * (build → check → sendWith, or abortAction), and broadcasting it anyway pays twice and breaks the wallet's
+ * records (13 Nov 2026 review). A result without sendWithResults (not the toolbox) relays its own tx only when
+ * it wasn't noSend. Parents first: the new tx goes last, after the sendWith txids it may spend.
+ */
+export function txidsToRelay(out: unknown, o: { noSend: boolean }): string[] {
+  const r = (out ?? {}) as ActionResult;
+  const subject = typeof r.txid === 'string' ? r.txid : undefined;
+  let ids: string[];
+  if (Array.isArray(r.sendWithResults)) {
+    ids = r.sendWithResults.filter((x) => typeof x?.txid === 'string' && x.status !== 'failed').map((x) => x.txid as string);
+  } else {
+    ids = !o.noSend && subject && r.tx?.length ? [subject] : [];
+  }
+  if (o.noSend && subject) ids = ids.filter((t) => t !== subject);
+  const uniq = [...new Set(ids)];
+  return subject && uniq.includes(subject) ? [...uniq.filter((t) => t !== subject), subject] : uniq;
+}
+
+/**
+ * The package version, read lazily: the Bun-compiled bNamesX PC miner has no package.json beside it, and reading it
+ * at import crashed the miner ('/$bunfs/package.json' ENOENT). Falls back to this constant; a test keeps them equal.
+ */
+export const VERSION_FALLBACK = '0.6.4';
+let serveVersionCache: string | undefined;
+/** What `getVersion` answers from serve. 0.6.1+ never relays a noSend build and only sends a site's own builds. */
+export function serveVersion(): string {
+  if (serveVersionCache) return serveVersionCache;
+  let v = VERSION_FALLBACK;
+  try {
+    const p = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    if (typeof p.version === 'string' && p.version) v = p.version;
+  } catch {
+    // a compiled binary: no package.json
+  }
+  return (serveVersionCache = `bwalletx-serve-${v}`);
+}
+/** A BRC-205 base version ("name-x.y.z"); only such a base may carry attributes. */
+const BRC205_BASE = /^[A-Za-z0-9][A-Za-z0-9._-]*-(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+/** Older @bsv/sdk validators (result validation, the binary wire) cap the whole version string at 30 bytes. */
+const VERSION_MAX = 30;
+/**
+ * The PIN level a wallet's getVersion result advertises: the BRC-205 `pin` attribute (`…; pin=3;`), the legacy `+p3`
+ * suffix (bWalletX up to 5.2.44) or a `pinnedProtocols` field, whichever is largest. 0 when there is none.
+ * Same rule as bWalletX's pinLevelFromVersion.
+ */
+export const pinLevelOf = (r: unknown): number => {
+  const o = typeof r === 'string' ? { version: r } : ((r ?? {}) as { version?: unknown; pinnedProtocols?: unknown });
+  const v = typeof o.version === 'string' && o.version.length <= 2048 ? o.version : '';
+  const m = v.match(/(?:\+p|; pin=)(\d{1,6})(?=;|$|\b)/);
+  const field = Number(o.pinnedProtocols);
+  return Math.max(Number.isSafeInteger(field) && field > 0 ? field : 0, m ? Number(m[1]) : 0);
+};
+/** `base; pin=N;` when that fits in 30 bytes and base is a BRC-205 base; else base alone (as bWalletX's versionWithPins). */
+export const versionWithPin = (base: string, pin: number) => {
+  if (!(pin > 0)) return base;
+  const v = `${base}; pin=${pin};`;
+  return BRC205_BASE.test(base) && v.length <= VERSION_MAX ? v : base;
+};
+/** Paired mode: serve's version plus the phone's PIN level, which sites read as `pin=N`. */
+export const pairedVersion = (phone: unknown) => versionWithPin(serveVersion(), pinLevelOf(phone));
+
+/**
+ * Re-trim a result BEEF to what the site declared it already holds (options.knownTxids), the way the toolbox does:
+ * each declared ancestor becomes txid-only; the subject never does. serve builds with the full BEEF so it can price the
+ * fee, then hands the site the trimmed one.
+ */
+export function trimToKnown(tx: number[], txid: string, known: readonly string[]): number[] {
+  const ks = known.filter((k) => k !== txid);
+  if (!ks.length) return tx;
+  try {
+    const b = Beef.fromBinary(tx);
+    b.version = sdk.BEEF_V2; // only V2 can carry txid-only entries
+    for (const k of ks) if (b.findTxid(k)) b.makeTxidOnly(k);
+    // Drop what only a now-txid-only ancestor needed: never carry an ancestor whose child was omitted.
+    const keep = new Set<string>();
+    const walk = (t: string) => {
+      if (keep.has(t)) return;
+      const e = b.findTxid(t);
+      if (!e) return;
+      keep.add(t);
+      if (!e.isTxidOnly) for (const i of e.inputTxids) walk(i);
+    };
+    walk(txid);
+    for (const e of [...b.txs]) if (!keep.has(e.txid)) b.removeExistingTxid(e.txid);
+    return b.toBinaryAtomic(txid);
+  } catch {
+    return tx;
+  }
+}
+/** Txids the caller's inputBEEF carries as txid-only (they must stay declared in knownTxids for the toolbox). */
+const txidOnlyIn = (beef: unknown): Set<string> => {
+  try {
+    return Array.isArray(beef) && beef.length ? new Set(Beef.fromBinary(beef as number[]).txs.filter((t) => t.isTxidOnly).map((t) => t.txid)) : new Set();
+  } catch {
+    return new Set();
+  }
+};
+
+/** Network fee of a signed AtomicBEEF tx: what its inputs bring minus what its outputs carry. undefined if an input's value is unknown. */
+export function feeOf(tx: ArrayLike<number>, inputBEEF?: ArrayLike<number>): number | undefined {
+  let t: InstanceType<typeof sdk.Transaction>;
+  try {
+    t = sdk.Transaction.fromAtomicBEEF(Array.from(tx));
+  } catch {
+    return undefined;
+  }
+  let caller: InstanceType<typeof Beef> | undefined;
+  try {
+    if (inputBEEF?.length) caller = Beef.fromBinary(Array.from(inputBEEF));
+  } catch {
+    caller = undefined;
+  }
+  let ins = 0;
+  for (const i of t.inputs) {
+    let v = i.sourceTransaction?.outputs[i.sourceOutputIndex]?.satoshis;
+    if (v === undefined && i.sourceTXID) v = caller?.findTxid(i.sourceTXID)?.tx?.outputs[i.sourceOutputIndex]?.satoshis;
+    if (v === undefined) return undefined;
+    ins += v;
+  }
+  return ins - t.outputs.reduce((n, x) => n + (x.satoshis ?? 0), 0);
+}
+
 /** Calls a site may make. Everything else (privileged key linkage, certificates) is refused. */
 const ALLOWED = new Set([
   'createAction',
@@ -339,6 +472,11 @@ export type ServeWallet = {
   call: (method: string, args: unknown, site: string) => Promise<unknown>;
   /** Outpoints ("txid.vout") the wallet itself holds as spendable BSV; inputs naming them are the account's money. */
   owned?: () => Promise<Set<string>>;
+  /**
+   * The wallet STORAGE's record of a tx (its proven_tx_reqs status), or null when storage has none. serve uses it to
+   * check an abort: a client-side batch abort can say aborted:true for a batch storage already committed (13 Nov 2026).
+   */
+  txStatus?: (txid: string) => Promise<string | null>;
   close: () => Promise<void>;
 };
 
@@ -351,12 +489,19 @@ export const localBackend = (w: AgentWallet): ServeWallet => {
       const r = await w.wallet.listOutputs({ basket: 'default', limit: 10_000 }, 'bwalletx-cli');
       return new Set(r.outputs.map((o) => o.outpoint));
     },
+    txStatus: storageTxStatus(w.wallet),
     close: () => w.close(),
   };
 };
 
+/** What the wallet's storage (local SQLite or the remote store) has for a txid: its proven_tx_reqs status, or null. */
+export const storageTxStatus = (wallet: Wallet) => async (txid: string) => {
+  const reqs = (await wallet.storage.findProvenTxReqs({ partial: { txid } })) as { status?: string }[];
+  return reqs[0]?.status ?? null;
+};
+
 /** Phase 1 (read-only) and phase 2 (createAction/signAction: the phone prompts every time). */
-export const PAIRED_FORWARD = new Set(['getPublicKey', 'listOutputs', 'isAuthenticated', 'waitForAuthentication', 'getNetwork', 'getHeight', 'getVersion', 'createAction', 'signAction']);
+export const PAIRED_FORWARD = new Set(['getPublicKey', 'listOutputs', 'isAuthenticated', 'waitForAuthentication', 'getNetwork', 'getHeight', 'createAction', 'signAction']);
 /** Never leave the machine, whatever the mode. */
 export const NEVER_FORWARD = new Set(['revealCounterpartyKeyLinkage', 'revealSpecificKeyLinkage']);
 
@@ -403,14 +548,19 @@ export type ServeOptions = {
   origins: string[];
   port?: number;
   onEvent?: (line: string) => void;
-  /** For tests: what is called to hand a signed tx to ARC (local mode only). */
-  arc?: (result: unknown) => Promise<void>;
+  /**
+   * For tests: what is called to hand one signed tx to ARC (local mode only), as { txid, tx: AtomicBEEF }.
+   * Called only for txids the wallet itself broadcast or queued (see txidsToRelay), never for a noSend build.
+   */
+  arc?: (result: { txid: string; tx: number[] }) => Promise<void>;
   /** For tests: BSV price instead of fetching it. */
   usdPerBsv?: () => Promise<number>;
   /** Most one createAction may move, in USD, whatever the account's own caps say. Default SERVE_MAX_USD_PER_ACTION. */
   maxUsdPerAction?: number;
   /** Most this serve session may move in total, in USD. Default SERVE_SESSION_BUDGET_USD. */
   sessionBudgetUsd?: number;
+  /** Most network fee one action may pay, in sats (local mode). Default SERVE_MAX_FEE_SATS. */
+  maxFeeSats?: number;
   /**
    * Let sites move tokens/ordinals: createActions with BSV-20/21 inscribed outputs or that name the
    * wallet's own outputs as inputs. Off by default: the caps value satoshis only, and a token output
@@ -442,6 +592,8 @@ export const hasTokenOutputs = (args: CreateActionArgs) =>
 export const namedOwnedInputs = (args: CreateActionArgs, owned: ReadonlySet<string>) =>
   (args.inputs ?? []).map((i) => i.outpoint).filter((op) => owned.has(op));
 export const SERVE_SESSION_BUDGET_USD = 5;
+/** Default most network fee per action: ~100 KB of data at the wallet's 100 sat/kB. A plain payment pays ~50. */
+export const SERVE_MAX_FEE_SATS = 10_000;
 
 /**
  * BRC-103/104 mutual-auth signatures and nonces. Keys are derived per counterparty, not per site, so an
@@ -469,6 +621,325 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
   const say = o.onEvent ?? (() => undefined);
   const arc = o.arc ?? relayToArc;
   const price = o.usdPerBsv ?? bsvUsd;
+  const maxFee = o.maxFeeSats ?? SERVE_MAX_FEE_SATS;
+
+  // Local mode bookkeeping (13 Nov 2026 review). The noSend builds each site made in this session: only that site
+  // may sendWith them, chain on their noSendChange or abort them. Their AtomicBEEF is kept for the ARC relay,
+  // capped in bytes (oldest dropped first: an evicted build can still be sent, it just gets no ARC nudge).
+  const owners = new Map<string, string>();
+  const beefs = new Map<string, Uint8Array>();
+  let beefBytes = 0;
+  const MAX_HELD = 10_000;
+  const MAX_BEEF_BYTES = 64 * 1024 * 1024;
+  type Pending = {
+    origin: string;
+    noSend: boolean;
+    sendWith: string[];
+    acceptDelayedBroadcast?: boolean;
+    returnTXIDOnly: boolean;
+    /** Sats the outputs take (counted at createAction) and the USD reserved for them then. */
+    sats: number;
+    usd: number;
+    description: string;
+    inputBEEF?: number[];
+    /** What the site declared it holds; the BEEF it gets back is trimmed to that. */
+    knownTxids: string[];
+  };
+  /** createActions waiting for signAction, by reference: whose they are and what the site asked for. */
+  const signRefs = new Map<string, Pending>();
+  const dropBeef = (txid: string) => {
+    const b = beefs.get(txid);
+    if (b) beefBytes -= b.length;
+    beefs.delete(txid);
+  };
+  const hold = (txid: string, origin: string, tx: ArrayLike<number>) => {
+    owners.delete(txid);
+    owners.set(txid, origin);
+    while (owners.size > MAX_HELD) {
+      const k = owners.keys().next().value as string;
+      owners.delete(k);
+      dropBeef(k);
+    }
+    dropBeef(txid);
+    const b = Uint8Array.from(tx);
+    if (b.length > MAX_BEEF_BYTES) return;
+    beefs.set(txid, b);
+    beefBytes += b.length;
+    while (beefBytes > MAX_BEEF_BYTES) dropBeef(beefs.keys().next().value as string);
+  };
+  const release = (txid: string) => {
+    owners.delete(txid);
+    dropBeef(txid);
+  };
+  const rememberRef = (ref: string, p: Pending) => {
+    signRefs.delete(ref);
+    signRefs.set(ref, p);
+    while (signRefs.size > 1_000) signRefs.delete(signRefs.keys().next().value as string);
+  };
+  const strings = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
+
+  const beefFor = (txid: string, subject: string | undefined, full: number[] | undefined): number[] | undefined => {
+    if (subject === txid && full?.length) return full;
+    const h = beefs.get(txid);
+    if (h) return Array.from(h);
+    if (!full?.length) return undefined;
+    try {
+      return Beef.fromBinary(full).findAtomicTransaction(txid)?.toAtomicBEEF(true);
+    } catch {
+      return undefined;
+    }
+  };
+  /** After the CLI's own wallet acted: relay only what the wallet itself sent or queued, never a noSend build. */
+  const relay = (out: ActionResult, noSend: boolean, full: number[] | undefined) => {
+    const ids = txidsToRelay({ ...out, tx: full }, { noSend });
+    if (!ids.length) return;
+    const jobs = ids.map((txid) => ({ txid, tx: beefFor(txid, out.txid, full) }));
+    for (const j of jobs) release(j.txid); // sent: no longer held
+    void (async () => {
+      for (const j of jobs) {
+        if (!j.tx) {
+          say(`${j.txid}: sent by the wallet; its BEEF isn't held any more, so no ARC relay`);
+          continue;
+        }
+        await arc({ txid: j.txid, tx: j.tx }).catch(() => undefined);
+      }
+    })();
+  };
+
+  /** Local mode: refuse what touches another site's builds, or builds serve doesn't know (13 Nov 2026 review). */
+  const localCheck = (call: string, args: Record<string, unknown>, host: string): string | null => {
+    const opts = (args.options ?? {}) as { sendWith?: unknown; noSendChange?: unknown };
+    const ref = typeof args.reference === 'string' ? args.reference : undefined;
+    if (call === 'signAction') {
+      const p = ref ? signRefs.get(ref) : undefined;
+      if (!p || p.origin !== host) return 'this signAction reference was not created by this site in this serve session';
+    }
+    if (call === 'createAction' || call === 'signAction') {
+      const bad = strings(opts.sendWith).filter((t) => owners.get(t) !== host);
+      if (bad.length)
+        return `sendWith names ${bad.join(', ')}, which this site did not build with noSend in this serve session (a build from before a serve restart can't be sent this way: abort it and build again)`;
+      const badChange = strings(opts.noSendChange).filter((op) => owners.get(op.split('.')[0]) !== host);
+      if (badChange.length) return `noSendChange names ${badChange.join(', ')}, which this site did not build in this serve session`;
+    }
+    if (call === 'abortAction') {
+      // Only what this site built in this serve session: an unknown action may be another app's held build (the
+      // phone's in shared mode, `store buy` between build and claim). After a serve restart the owner aborts
+      // leftovers with `bwalletx brc100 abort <txid>`.
+      const who = ref ? (owners.get(ref) ?? signRefs.get(ref)?.origin) : undefined;
+      if (who !== host)
+        return who
+          ? 'this action was built by another site'
+          : "serve doesn't know this action: a site can only abort what it built in this serve session (the owner can run `bwalletx brc100 abort <txid>`)";
+    }
+    return null;
+  };
+
+  const isNewTx = (args: Record<string, unknown>) =>
+    !!((args.outputs as unknown[] | undefined)?.length || (args.inputs as unknown[] | undefined)?.length) || !strings((args.options as { sendWith?: unknown } | undefined)?.sendWith).length;
+  /** Every build is made noSend first, so serve can price it (fee included) before anything leaves; serve then sends it. */
+  // knownTxids would trim the parents serve needs to price the fee (and the toolbox's batch planner fails on
+  // noSend + knownTxids): build with only the ones the caller's inputBEEF really carries txid-only, then trim the reply.
+  const forced = (opts: Record<string, unknown>, keepKnown: string[]) => ({ ...opts, noSend: true, sendWith: [], returnTXIDOnly: false, knownTxids: keepKnown });
+  type Ctx = { committed: boolean };
+  type Done =
+    | { out: ActionResult & Record<string, unknown>; full?: number[]; fee: number; noSend: boolean; logAs?: string; logUsd?: number }
+    | { refused: string };
+
+  /**
+   * Local mode createAction/signAction: build noSend, check the real cost (outputs + network fee) against the fee cap,
+   * the per-payment cap, the session budget and the account gate, abort if over, else send it with sendWith
+   * (unless the site asked for noSend). A sendWith-only createAction moves no new money (its txids were checked).
+   */
+  const localAction = async (call: string, args: Record<string, unknown>, host: string, sats: number, usd: number, ctx: Ctx): Promise<Done> => {
+    const opts = (args.options ?? {}) as Record<string, unknown>;
+    if (call === 'createAction' && !isNewTx(args)) {
+      const out = (await w.call(call, args, host)) as ActionResult & Record<string, unknown>;
+      return { out, fee: 0, noSend: false };
+    }
+    const bool = (v: unknown) => (typeof v === 'boolean' ? v : undefined);
+    let p: Pending;
+    let result: ActionResult & Record<string, unknown>;
+    const ref = typeof args.reference === 'string' ? args.reference : '';
+    if (call === 'createAction') {
+      p = {
+        origin: host,
+        noSend: opts.noSend === true,
+        sendWith: strings(opts.sendWith),
+        acceptDelayedBroadcast: bool(opts.acceptDelayedBroadcast),
+        returnTXIDOnly: opts.returnTXIDOnly === true,
+        sats,
+        usd,
+        description: String(args.description ?? ''),
+        inputBEEF: Array.isArray(args.inputBEEF) ? (args.inputBEEF as number[]) : undefined,
+        knownTxids: strings(opts.knownTxids),
+      };
+      const txidOnly = txidOnlyIn(args.inputBEEF);
+      result = (await w.call('createAction', { ...args, options: forced(opts, p.knownTxids.filter((t) => txidOnly.has(t))) }, host)) as typeof result;
+      const pendingRef = result.signableTransaction?.reference;
+      if (typeof pendingRef === 'string') {
+        rememberRef(pendingRef, p);
+        return { out: result, fee: 0, noSend: true };
+      }
+    } else {
+      const prior = signRefs.get(ref) as Pending;
+      p = {
+        ...prior,
+        noSend: bool(opts.noSend) ?? prior.noSend,
+        sendWith: Array.isArray(opts.sendWith) ? strings(opts.sendWith) : prior.sendWith,
+        acceptDelayedBroadcast: bool(opts.acceptDelayedBroadcast) ?? prior.acceptDelayedBroadcast,
+        returnTXIDOnly: bool(opts.returnTXIDOnly) ?? prior.returnTXIDOnly,
+      };
+      const { knownTxids: _k, ...signOpts } = forced(opts, []); // signAction takes no knownTxids
+      result = (await w.call('signAction', { ...args, options: signOpts }, host)) as typeof result;
+      signRefs.delete(ref);
+    }
+
+    const txid = typeof result.txid === 'string' ? result.txid : undefined;
+    const full = result.tx?.length ? Array.from(result.tx) : undefined;
+    const refuse = async (why: string): Promise<Done> => {
+      if (txid) await w.call('abortAction', { reference: txid }, host).catch(() => undefined);
+      // signAction: the whole action is dropped and the site never got it signed, so its createAction reservation goes back.
+      if (call === 'signAction') sessionSpentUsd = Math.max(0, sessionSpentUsd - p.usd);
+      return { refused: why };
+    };
+    let fee: number | undefined;
+    let feeUsd = 0;
+    let totalUsd = 0;
+    try {
+      if (!txid || !full) return await refuse('the wallet returned no transaction to check');
+      fee = feeOf(full, p.inputBEEF);
+      if (fee === undefined) return await refuse("could not work out this payment's network fee, so nothing was sent");
+      if (fee > maxFee) return await refuse(`the network fee, ${fee} sats, is over the ${maxFee}-sat fee cap per payment (serve --max-fee-sats)`);
+      const rate = await price();
+      feeUsd = (fee / 1e8) * rate;
+      totalUsd = ((p.sats + fee) / 1e8) * rate;
+      if (totalUsd > maxPerAction + 1e-9) return await refuse(`$${totalUsd.toFixed(4)} with the network fee is over the $${maxPerAction} per-payment cap for sites`);
+      // The outputs are reserved already (this call, or the createAction before a signAction); add the fee.
+      if (sessionSpentUsd + feeUsd > budget + 1e-9) return await refuse(`this serve session's $${budget} budget is used ($${sessionSpentUsd.toFixed(4)} spent)`);
+      // createAction: nothing logged yet, so the gate sees outputs + fee. signAction: its outputs were logged at createAction.
+      const g = gateAction(o.account, { kind: 'send', token: 'BSV', usd: call === 'createAction' ? totalUsd : feeUsd, to: host });
+      if (!g.ok) return await refuse(g.reason);
+      if (g.paper) return await refuse('paper mode: nothing is signed');
+      sessionSpentUsd += feeUsd;
+    } catch (e) {
+      if (txid) await w.call('abortAction', { reference: txid }, host).catch(() => undefined);
+      throw e;
+    }
+    ctx.committed = true;
+    // Count each payment once toward the rate limit: a signAction's outputs were logged (as a send) at createAction.
+    const logAs = call === 'createAction' || p.sats === 0 ? 'send' : 'brc100-signAction';
+    const logUsd = call === 'createAction' ? totalUsd : feeUsd;
+    hold(txid, host, full); // until it is sent
+    const sw = [...p.sendWith, ...(p.noSend ? [] : [txid])];
+    if (sw.length) {
+      let sent: ActionResult & { notDelayedResults?: unknown };
+      const sendStep = async () =>
+        (await w.call(
+          'createAction',
+          {
+            description: p.description.length >= 5 ? p.description : 'bwalletx serve: send',
+            options: { sendWith: sw, ...(p.acceptDelayedBroadcast !== undefined && { acceptDelayedBroadcast: p.acceptDelayedBroadcast }) },
+          },
+          host,
+        )) as typeof sent;
+      try {
+        sent = await sendStep();
+      } catch (first) {
+        // Once more first: the toolbox's commit is idempotent (an already-committed batch returns its saved result),
+        // so a send that went through but whose answer was lost comes back as a plain success.
+        say(`${host} ${call}: sending ${txid} failed (${(first as Error)?.message ?? first}); trying once more`);
+        try {
+          sent = await sendStep();
+        } catch (e) {
+          throw await sendFailed(e, { call, host, txid, p, logAs, logUsd, ctx });
+        }
+      }
+      result.sendWithResults = sent.sendWithResults;
+      result.notDelayedResults = sent.notDelayedResults;
+    }
+    if (!p.noSend) delete result.noSendChange;
+    if (p.returnTXIDOnly) delete result.tx;
+    else if (p.knownTxids.length) result.tx = trimToKnown(full, txid, p.knownTxids);
+    return { out: result, full, fee, noSend: p.noSend, logAs, logUsd };
+  };
+
+  /**
+   * The send step failed after every check passed. Local mode has no noSend expiry, so nothing may be left locked:
+   * try abortAction, which the toolbox only allows while the tx is still nosend and unknown to the network. If it
+   * aborts, nothing was paid and the coins are back; if not, the wallet has it (sending, or already out), so it
+   * stays counted and logged, and the site gets the txid to check before paying again.
+   */
+  const sendFailed = async (
+    e: unknown,
+    c: { call: string; host: string; txid: string; p: Pending; logAs: string; logUsd: number; ctx: Ctx },
+  ): Promise<Error> => {
+    const err = e as Error & { sendWithResults?: unknown };
+    const why = err?.message ?? String(e);
+    if (c.p.noSend) {
+      // The site's own held builds failed to go; the new one stays held, as it asked.
+      return Object.assign(new Error(`built ${c.txid} and held it as asked, but sending ${c.p.sendWith.join(', ')} failed: ${why}`), {
+        txid: c.txid,
+        aborted: false,
+        sendWithResults: err?.sendWithResults,
+      });
+    }
+    const said = await w.call('abortAction', { reference: c.txid }, c.host).then(
+      (r) => (r as { aborted?: unknown } | null)?.aborted === true,
+      () => false,
+    );
+    // Never take the abort's word alone: in action-batch mode the toolbox aborts its client-side batch and says
+    // aborted:true even when storage already committed it (then its monitor sends it later). Only storage with no
+    // record of the tx, or one marked invalid by a real abort, proves nothing will go out.
+    let stored: string | null | undefined;
+    if (said) stored = w.txStatus ? await w.txStatus(c.txid).catch(() => undefined) : undefined;
+    const aborted = said && (stored === null || stored === 'invalid');
+    if (said && !aborted) say(`${c.host} ${c.call}: the wallet said ${c.txid} was aborted, but storage has it as ${stored ?? 'unknown'}: treating it as sent`);
+    if (aborted) {
+      release(c.txid);
+      c.ctx.committed = false; // runAndRefund gives this call's reservation back
+      if (c.call === 'signAction') sessionSpentUsd = Math.max(0, sessionSpentUsd - c.p.usd);
+      say(`${c.host} ${c.call}: sending ${c.txid} failed (${why}); aborted, nothing paid`);
+      return Object.assign(new Error(`payment ${c.txid} was not sent (${why}); it was aborted, so nothing was paid and its coins are back`), {
+        txid: c.txid,
+        aborted: true,
+        sendWithResults: err?.sendWithResults,
+      });
+    }
+    appendLog(o.account, { at: Date.now(), action: c.logAs, detail: `${c.host}: ${c.call} ${c.txid}: send failed (${why}); it may be on the network`, usd: c.logUsd });
+    say(`${c.host} ${c.call}: sending ${c.txid} failed (${why}); the wallet still has it`);
+    return Object.assign(
+      new Error(`sending payment ${c.txid} failed (${why}), but the wallet may have shared it already: check ${c.txid} before paying again (retry with sendWith, or abortAction if it never went out)`),
+      { txid: c.txid, aborted: false, sendWithResults: err?.sendWithResults },
+    );
+  };
+
+  // Paired mode: the phone's PIN level for getVersion, cached. Asking the phone queues behind its prompts (up to 75 s)
+  // while sites give getVersion 1.5–2.5 s, so the answer comes from the cache and the phone is asked in the background.
+  let pin: number | undefined;
+  let pinAt = 0;
+  let pinAsk: Promise<void> | null = null;
+  const PIN_TTL_MS = 5 * 60_000;
+  const askPin = (site: string) =>
+    (pinAsk ??= w
+      .call('getVersion', {}, site)
+      .then(
+        (r) => {
+          pin = pinLevelOf(r);
+          pinAt = Date.now();
+        },
+        () => undefined,
+      )
+      .finally(() => {
+        pinAsk = null;
+      }));
+  const pinLevel = async (site: string) => {
+    if (pin === undefined || Date.now() - pinAt > PIN_TTL_MS) {
+      const asking = askPin(site);
+      // First time only: wait briefly so the first answer can carry it; never long enough for a site to time out.
+      if (pin === undefined) await Promise.race([asking, new Promise((r) => setTimeout(r, 1000))]);
+    }
+    return pin ?? 0;
+  };
 
   const send = (res: ServerResponse, status: number, body: unknown, origin?: string) => {
     res.writeHead(status, {
@@ -536,10 +1007,16 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     const authed = checkToken(host, bearerOf(req.headers.authorization));
     if (!authed) {
       if (req.method === 'POST' && UNAUTHENTICATED.has(call)) {
-        return send(res, 200, call === 'getVersion' ? { version: 'bwalletx-1.0.0' } : { authenticated: false }, origin);
+        return send(res, 200, call === 'getVersion' ? { version: serveVersion() } : { authenticated: false }, origin);
       }
       say(`refused ${host} ${call || '(no call)'}: not paired (no valid token)`);
       return send(res, 401, refusal('bwalletx serve: this site is not paired; POST /pair and approve it in the serve terminal'), origin);
+    }
+    // serve answers for itself, so a client can tell a 0.6.1+ serve from an older one. Paired mode adds the phone's
+    // PIN level (`; pin=N;`), which sites read.
+    if (call === 'getVersion' && req.method === 'POST') {
+      if (!w.paired) return send(res, 200, { version: serveVersion() }, origin);
+      return send(res, 200, { version: versionWithPin(serveVersion(), await pinLevel(host)) }, origin);
     }
     if (req.method !== 'POST' || !ALLOWED.has(call) || NEVER_FORWARD.has(call) || (w.paired && !PAIRED_FORWARD.has(call))) return send(res, 400, refusal(`bwalletx serve: ${call || 'this call'} is not offered`), origin);
 
@@ -564,11 +1041,19 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     // createAction/signAction: gate → sign → log under the account's spend lock, so parallel requests
     // (or another process on the same account) can't all pass the daily cap before any is logged.
     const spends = call === 'createAction' || call === 'signAction';
-    return spends ? withSpendLock(o.account, () => runAndRefund(res, call, args, host, origin)) : run(res, call, args, host, origin);
+    return spends ? withSpendLock(o.account, () => runAndRefund(res, call, args, host, origin)) : run(res, call, args, host, origin, { committed: false });
   };
 
-  const run = async (res: ServerResponse, call: string, args: Record<string, unknown>, host: string, origin: string) => {
+  const run = async (res: ServerResponse, call: string, args: Record<string, unknown>, host: string, origin: string, ctx: Ctx) => {
     let sats = 0;
+    let reservedUsd = 0;
+    if (!w.paired) {
+      const why = localCheck(call, args, host);
+      if (why) {
+        say(`REFUSED ${host} ${call}: ${why}`);
+        return send(res, 400, refusal(`bWalletX agent refused: ${why}`), origin);
+      }
+    }
     if (isAuthProtocolCall(call, args) && !singleSite) {
       say(`refused ${host} ${call}: login signatures need serve to allow exactly one site`);
       return send(res, 400, refusal('bwalletx serve: login (BRC-103) signatures are only made when one site is allowed; restart with a single --origin'), origin);
@@ -601,23 +1086,50 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       }
       if (g.paper) return send(res, 400, refusal('bWalletX agent is in paper mode: nothing is signed'), origin);
       sessionSpentUsd += usd; // reserved under the spend lock; a failed sign below gives it back
+      reservedUsd = usd;
     }
 
+    const acts = call === 'createAction' || call === 'signAction';
     try {
-      const out = await w.call(call, args, host);
-      // The phone broadcasts what it signs; only the CLI's own wallet needs the ARC nudge.
-      if (!w.paired && (call === 'createAction' || call === 'signAction')) arc(out).catch(() => undefined);
+      let out: unknown;
+      let fee = 0;
+      let noSend = acts && (args.options as { noSend?: unknown } | undefined)?.noSend === true;
+      let logAs: string | undefined;
+      let logUsd: number | undefined;
+      if (!w.paired && acts) {
+        const d = await localAction(call, args, host, sats, reservedUsd, ctx);
+        if ('refused' in d) {
+          say(`REFUSED ${host} ${call}: ${d.refused}`);
+          return send(res, 400, refusal(`bWalletX agent refused: ${d.refused}`), origin);
+        }
+        out = d.out;
+        fee = d.fee;
+        noSend = d.noSend;
+        logAs = d.logAs;
+        logUsd = d.logUsd;
+        // The phone broadcasts what it signs; only the CLI's own wallet needs the ARC nudge (never a noSend build).
+        relay(d.out, d.noSend, d.full);
+      } else {
+        out = await w.call(call, args, host);
+      }
+      if (!w.paired && call === 'abortAction' && typeof args.reference === 'string') {
+        release(args.reference);
+        signRefs.delete(args.reference);
+      }
       if (LOGGED.has(call)) {
         const a = args as { description?: string };
         const r = out as { txid?: string };
-        const usd = sats ? (sats / 1e8) * (await price().catch(() => 0)) : 0;
+        const spent = sats + fee;
+        const usd = logUsd ?? (spent ? (spent / 1e8) * (await price().catch(() => 0)) : 0);
+        const tag = noSend && r?.txid ? ' (noSend: built, not sent)' : '';
         appendLog(o.account, {
           at: Date.now(),
-          action: call === 'createAction' ? (sats ? 'send' : 'sign') : `brc100-${call}`,
-          detail: `${host}: ${call}${a.description ? ` "${a.description}"` : ''}${r?.txid ? ` ${r.txid}` : ''}${sats ? ` (${sats} sats)` : ''}`,
+          // A fee-only action is still a spend: it counts toward the rate limit and the daily cap.
+          action: logAs ?? (call === 'createAction' ? (sats ? 'send' : 'sign') : `brc100-${call}`),
+          detail: `${host}: ${call}${a.description ? ` "${a.description}"` : ''}${r?.txid ? ` ${r.txid}` : ''}${sats ? ` (${sats} sats)` : ''}${fee ? ` (fee ${fee} sats)` : ''}${tag}`,
           usd,
         });
-        say(`${host} ${call}${a.description ? `: ${a.description}` : ''}${r?.txid ? ` → ${r.txid}` : ''}`);
+        say(`${host} ${call}${a.description ? `: ${a.description}` : ''}${r?.txid ? ` → ${r.txid}` : ''}${tag}`);
       }
       send(res, 200, out ?? {}, origin);
     } catch (e) {
@@ -625,13 +1137,17 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       say(`${host} ${call} failed: ${err.message ?? String(e)}`);
       if (err.name === 'WalletUnreachable') return send(res, 503, refusal(`bWalletX: ${err.message}`), origin);
       if (err.name === 'WERR_INSUFFICIENT_FUNDS') return send(res, 400, { isError: true, code: 7, totalSatoshisNeeded: err.totalSatoshisNeeded, moreSatoshisNeeded: err.moreSatoshisNeeded }, origin);
-      send(res, 400, refusal(err.message ?? String(e)), origin);
+      // A failed send names the payment, so the site can check it before paying again.
+      const extra = typeof err.txid === 'string' ? { txid: err.txid, aborted: err.aborted === true } : {};
+      send(res, 400, { ...refusal(err.message ?? String(e)), ...extra }, origin);
     }
   };
   const runAndRefund = async (res: ServerResponse, call: string, args: Record<string, unknown>, host: string, origin: string) => {
     const before = sessionSpentUsd;
-    await run(res, call, args, host, origin);
-    if (res.statusCode !== 200 && sessionSpentUsd > before) sessionSpentUsd = before;
+    const ctx: Ctx = { committed: false };
+    await run(res, call, args, host, origin, ctx);
+    // Refund only what was never signed and sent: once a build passed every check and was handed on, it stays counted.
+    if (res.statusCode !== 200 && !ctx.committed && sessionSpentUsd > before) sessionSpentUsd = before;
   };
 
   const server = createServer((req, res) => {
