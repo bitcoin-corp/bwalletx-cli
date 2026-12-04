@@ -112,7 +112,7 @@ describe('serve payment safety', () => {
     expect((await two.post('createSignature', { ...auth, protocolID: [2, 'my app sig'] })).status).toBe(200);
     expect(two.calls).toEqual(['createSignature']);
     cleanups.splice(0).forEach((f) => f());
-    const one = await setup(['a.example']);
+    const one = await setup(['a.example'], { loginKeys: [auth.counterparty] });
     expect((await one.post('createSignature', auth)).status).toBe(200);
   });
 

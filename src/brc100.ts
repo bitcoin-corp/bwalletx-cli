@@ -568,6 +568,11 @@ export type ServeOptions = {
    */
   allowTokenTransfers?: boolean;
   /**
+   * Identity keys of the servers the one allowed site may log in to (BRC-103/104). A login signature names no
+   * site, only the server's key, so it is made only for a key the owner listed. None listed: no login signatures.
+   */
+  loginKeys?: string[];
+  /**
    * Ask the owner to approve a new site: shows the origin and the 8-digit comparison code, resolves y/N.
    * Without it every pairing request is refused (no site can get a token).
    */
@@ -598,15 +603,33 @@ export const SERVE_MAX_FEE_SATS = 10_000;
 /**
  * BRC-103/104 mutual-auth signatures and nonces. Keys are derived per counterparty, not per site, so an
  * allowed site could ask for a login signature addressed to ANOTHER site's server and relay it. Those are
- * only signed when serve allows a single origin, which stops one allowed site using another's login.
- * It does NOT stop that single site naming some other server as counterparty: the signed bytes are nonces,
- * with no origin to check (open, see the 4 Dec 2026 review).
+ * only signed when serve allows a single origin, and only towards a server key the owner listed
+ * (loginKeys): otherwise that one site could name any server as counterparty and relay the login.
  */
 const AUTH_PROTOCOLS = new Set(['auth message signature', 'server hmac']);
 export const isAuthProtocolCall = (call: string, args: unknown) => {
   if (!['createSignature', 'createHmac'].includes(call)) return false;
   const p = (args as { protocolID?: unknown } | null)?.protocolID;
   return Array.isArray(p) && typeof p[1] === 'string' && AUTH_PROTOCOLS.has(p[1].trim().toLowerCase());
+};
+
+/** Why this BRC-103 call must not be made, or null. The site's own nonce (an HMAC to ourselves) is always fine. */
+export const loginKeyRefusal = (call: string, args: unknown, loginKeys: ReadonlySet<string>): string | null => {
+  const a = (args ?? {}) as { protocolID?: unknown[]; counterparty?: unknown };
+  const nonce = call === 'createHmac' && String(a.protocolID?.[1]).trim().toLowerCase() === 'server hmac';
+  if (nonce && (a.counterparty === undefined || a.counterparty === 'self')) return null;
+  if (typeof a.counterparty === 'string' && loginKeys.has(a.counterparty.toLowerCase())) return null;
+  return `login (BRC-103) signatures are only made for a server key you listed; restart with --login-key ${typeof a.counterparty === 'string' ? a.counterparty.slice(0, 66) : '<server identity key>'} if you trust it`;
+};
+
+/** Plain http is only for this machine: pairing is by host name, so http://x would share https://x's slot. */
+export const insecureOrigin = (origin: string) => {
+  try {
+    const u = new URL(origin);
+    return u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  } catch {
+    return false;
+  }
 };
 
 /**
@@ -671,6 +694,8 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
   const budget = o.sessionBudgetUsd ?? SERVE_SESSION_BUDGET_USD;
   let sessionSpentUsd = 0;
   const singleSite = allowed.size === 1;
+  const loginKeys = new Set((o.loginKeys ?? []).map((k) => k.toLowerCase()));
+  if ([...loginKeys].some((k) => !/^0[23][0-9a-f]{64}$/.test(k))) throw new Error('bwalletx serve: --login-key takes a server identity key (66 hex characters)');
   const say = o.onEvent ?? (() => undefined);
   const arc = o.arc ?? relayToArc;
   const price = o.usdPerBsv ?? bsvUsd;
@@ -1020,7 +1045,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     }
     const origin = String(req.headers.origin ?? req.headers.originator ?? '');
     const host = hostOf(origin);
-    const ok = host && allowed.has(host);
+    const ok = host && allowed.has(host) && !insecureOrigin(origin);
     if (req.method === 'OPTIONS') {
       res.writeHead(ok ? 204 : 403, {
         ...(ok && {
@@ -1117,6 +1142,13 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     if (isAuthProtocolCall(call, args) && !singleSite) {
       say(`refused ${host} ${call}: login signatures need serve to allow exactly one site`);
       return send(res, 400, refusal('bwalletx serve: login (BRC-103) signatures are only made when one site is allowed; restart with a single --origin'), origin);
+    }
+    if (isAuthProtocolCall(call, args)) {
+      const why = loginKeyRefusal(call, args, loginKeys);
+      if (why) {
+        say(`refused ${host} ${call}: ${why}`);
+        return send(res, 400, refusal(`bwalletx serve: ${why}`), origin);
+      }
     }
     if (call === 'createAction') {
       const a = args as unknown as CreateActionArgs;

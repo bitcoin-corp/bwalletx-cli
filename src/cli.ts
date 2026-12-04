@@ -670,8 +670,9 @@ program
   .option('--budget-usd <n>', 'most this serve session may move in total, in USD', '5')
   .option('--max-fee-sats <n>', 'most network fee one payment may pay, in sats (local/shared wallet)', '10000')
   .option('--allow-token-transfers', 'let sites move BSV-21 tokens / ordinals (the USD caps cannot value them)')
+  .option('--login-key <identityKey...>', 'server identity keys the one allowed site may log in to (BRC-103); none: no login signatures')
   .action(
-    run(async (o: { account?: string; origin?: string[]; listPairings?: boolean; revoke?: string; port: string; shared?: boolean; wallet?: string; maxUsd: string; budgetUsd: string; maxFeeSats: string; allowTokenTransfers?: boolean }) => {
+    run(async (o: { loginKey?: string[]; account?: string; origin?: string[]; listPairings?: boolean; revoke?: string; port: string; shared?: boolean; wallet?: string; maxUsd: string; budgetUsd: string; maxFeeSats: string; allowTokenTransfers?: boolean }) => {
       const sp = await import('./servePairing.js');
       if (o.listPairings) {
         const all = sp.listPairings();
@@ -686,7 +687,7 @@ program
       }
       if (!o.origin?.length) throw new Error('serve needs --origin <host...> (or --list-pairings / --revoke <origin>)');
       const origins = o.origin;
-      await og.requireOwner(`serve this wallet to ${origins.join(', ')}`);
+      await og.requireOwner(`serve this wallet to ${origins.join(', ')}${o.loginKey?.length ? ` and sign logins to ${o.loginKey.join(', ')}` : ''}`);
       const confirmPairing = async ({ origin, code }: { origin: string; code: string }) => {
         if (!process.stdin.isTTY) {
           console.log(`Pairing request from ${origin} refused: serve has no terminal to ask in.`);
@@ -703,7 +704,7 @@ program
           rl.close();
         }
       };
-      const limits = { maxUsdPerAction: Number(o.maxUsd), sessionBudgetUsd: Number(o.budgetUsd), maxFeeSats: Number(o.maxFeeSats), allowTokenTransfers: !!o.allowTokenTransfers, confirmPairing };
+      const limits = { maxUsdPerAction: Number(o.maxUsd), sessionBudgetUsd: Number(o.budgetUsd), maxFeeSats: Number(o.maxFeeSats), allowTokenTransfers: !!o.allowTokenTransfers, loginKeys: o.loginKey, confirmPairing };
       if (!(limits.maxUsdPerAction >= 0) || !(limits.sessionBudgetUsd >= 0)) throw new Error('--max-usd and --budget-usd must be numbers >= 0');
       if (!(Number.isInteger(limits.maxFeeSats) && limits.maxFeeSats >= 0)) throw new Error('--max-fee-sats must be a whole number of sats >= 0');
       const kind = o.wallet ?? (o.shared ? 'shared' : 'local');

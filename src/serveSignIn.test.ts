@@ -12,7 +12,7 @@ import { PrivateKey, ProtoWallet } from '@bsv/sdk';
 const dir = mkdtempSync(join(tmpdir(), 'bwx-serve-signin-'));
 process.env.BWALLETX_HOME = dir;
 const { writeConfig } = await import('./store');
-const { serve, signInBindingRefusal } = await import('./brc100');
+const { serve, signInBindingRefusal, insecureOrigin } = await import('./brc100');
 const { issueToken } = await import('./servePairing');
 
 const cleanups: (() => unknown)[] = [];
@@ -28,7 +28,7 @@ const msg = (origin: string, ...extra: string[]) =>
   [`Sign in to ${new URL(origin).host} with bWallet`, '', `Origin: ${origin}`, 'Nonce: abcdefgh12', ...extra].join('\n');
 const signIn = (text: string) => ({ protocolID: [2, 'bwallet sign in'], keyID: 'abcdefgh12', counterparty: 'anyone', data: bytes(text) });
 
-async function setup() {
+async function setup(origins = ['a.example', 'b.example', 'localhost:3000'], opts: { loginKeys?: string[] } = {}) {
   writeConfig({ accounts: { main: { name: 'main', kind: 'paired', identityAddress: '1x', payAddress: '', ordAddress: '', dailyCapUsd: null, stopped: false, importedAt: Date.now() } }, defaultAccount: 'main' } as never);
   const proto = new ProtoWallet(PrivateKey.fromRandom()) as unknown as Record<string, (a: unknown) => Promise<unknown>>;
   const calls: string[] = [];
@@ -40,13 +40,13 @@ async function setup() {
     },
     close: async () => undefined,
   };
-  const server = await serve(w, { account: 'main', origins: ['a.example', 'b.example', 'localhost:3000'], port: 0 });
+  const server = await serve(w, { account: 'main', origins, port: 0, ...opts });
   cleanups.push(() => new Promise((r) => server.close(r)));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const tokenA = issueToken('a.example');
   const tokenLocal = issueToken('localhost:3000');
-  const post = async (body: unknown, headers: Record<string, string>, token = tokenA) => {
-    const r = await fetch(`${url}/createSignature`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers }, body: JSON.stringify(body) });
+  const post = async (body: unknown, headers: Record<string, string>, token = tokenA, method = 'createSignature') => {
+    const r = await fetch(`${url}/${method}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers }, body: JSON.stringify(body) });
     return { status: r.status, acao: r.headers.get('access-control-allow-origin'), body: (await r.json()) as Record<string, unknown> };
   };
   return { url, post, calls, proto, tokenLocal };
@@ -124,5 +124,33 @@ describe('serve sign-in is bound to the requesting origin', () => {
     const r = await post({ ...signIn(msg(B)), protocolID: { 0: 2, 1: 'bwallet sign in' } }, { Origin: A });
     expect(r.status).toBe(400);
     expect(r.body.signature).toBeUndefined();
+  });
+
+  it('one allowed site gets a login signature only for a server key the owner listed', async () => {
+    const mine = PrivateKey.fromRandom().toPublicKey().toString();
+    const other = PrivateKey.fromRandom().toPublicKey().toString();
+    const auth = (counterparty?: string) => ({ protocolID: [2, 'auth message signature'], keyID: 'nonce peer', counterparty, data: [1, 2] });
+    const none = await setup(['a.example']);
+    expect((await none.post(auth(other), { Origin: A })).status).toBe(400);
+    const one = await setup(['a.example'], { loginKeys: [mine] });
+    // a.example names another server, or nobody (publicly verifiable): refused before the wallet.
+    for (const c of [other, 'anyone', 'self', undefined]) expect((await one.post(auth(c), { Origin: A })).status, String(c)).toBe(400);
+    expect((await one.post({ protocolID: [2, 'server hmac'], keyID: 'abc', counterparty: other, data: [1] }, { Origin: A }, undefined, 'createHmac')).status).toBe(400);
+    expect(one.calls).toEqual([]);
+    expect((await one.post(auth(mine), { Origin: A })).status).toBe(200);
+    // The client's own nonce is an HMAC to ourselves: needed by every login, usable by no other server.
+    expect((await one.post({ protocolID: [2, 'server hmac'], keyID: 'abc', data: [1] }, { Origin: A }, undefined, 'createHmac')).status).toBe(200);
+    await expect(setup(['a.example'], { loginKeys: ['nonsense'] })).rejects.toThrow(/identity key/);
+  });
+
+  it('a plain-http site cannot share an https site\'s pairing slot', async () => {
+    const { url, post, calls } = await setup();
+    expect((await post(signIn(msg('http://a.example')), { Origin: 'http://a.example' })).status).toBe(403);
+    const pair = await fetch(`${url}/pair`, { method: 'POST', headers: { Origin: 'http://a.example' } });
+    expect(pair.status).toBe(403);
+    expect(calls).toEqual([]);
+    expect(insecureOrigin('http://localhost:3000')).toBe(false);
+    expect(insecureOrigin('http://127.0.0.1:3000')).toBe(false);
+    expect(insecureOrigin('http://localhost.evil.example')).toBe(true);
   });
 });

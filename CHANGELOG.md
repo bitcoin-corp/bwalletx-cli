@@ -5,6 +5,9 @@
 - **Security (H-1): `serve` signs a "Sign in with bWalletX" message only for the site asking.** With several sites
   allowed, one could get a sign-in signature over another's challenge. The text must have an `Origin:` line that is
   exactly the requesting origin and name no other; hashes and unreadable text are refused.
+- **Breaking: BRC-103 logins through `serve` need `--login-key <server identity key>`.** Without it one allowed site
+  could get a login for any server. A refusal prints the key that was asked for.
+- **`serve` refuses plain `http://` sites** other than this machine.
 
 ## 0.6.4
 
