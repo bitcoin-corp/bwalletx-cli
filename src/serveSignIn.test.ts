@@ -12,7 +12,7 @@ import { PrivateKey, ProtoWallet } from '@bsv/sdk';
 const dir = mkdtempSync(join(tmpdir(), 'bwx-serve-signin-'));
 process.env.BWALLETX_HOME = dir;
 const { writeConfig } = await import('./store');
-const { serve, signInBindingRefusal, insecureOrigin } = await import('./brc100');
+const { serve, signInBindingRefusal, insecureOrigin, hubProtocolRefusal, HUB_ORIGIN } = await import('./brc100');
 const { issueToken } = await import('./servePairing');
 
 const cleanups: (() => unknown)[] = [];
@@ -152,5 +152,41 @@ describe('serve sign-in is bound to the requesting origin', () => {
     expect(insecureOrigin('http://localhost:3000')).toBe(false);
     expect(insecureOrigin('http://127.0.0.1:3000')).toBe(false);
     expect(insecureOrigin('http://localhost.evil.example')).toBe(true);
+  });
+});
+
+describe("the sign-on hub's protocol is the hub's alone", () => {
+  const hubLine = 'Sign in to id.bwalletx.com · challenge abcdefgh12 · 2026-12-04T12:00:00.000Z';
+  const hubSign = (text: string, name = 'bwalletx id sign in') => ({ protocolID: [2, name], keyID: 'abcdefgh12', counterparty: 'anyone', data: bytes(text) });
+
+  it('site A asking for the hub protocol is refused, before the wallet is asked', async () => {
+    const { post, calls } = await setup();
+    for (const name of ['bwalletx id sign in', ' Bwalletx ID Sign In ']) {
+      const r = await post(hubSign(hubLine, name), { Origin: A });
+      expect(r.status).toBe(400);
+      expect(String(r.body.message)).toMatch(/belongs to https:\/\/id\.bwalletx\.com only/);
+    }
+    // Every method under that protocol, not only signatures (a key read would let A build its own proof later).
+    expect((await post({ protocolID: [2, 'bwalletx id sign in'], keyID: 'abcdefgh12', counterparty: 'anyone' }, { Origin: A }, undefined, 'getPublicKey')).status).toBe(400);
+    expect(calls).toEqual([]);
+  });
+
+  it('from the hub itself: only the exact hub line, as text', () => {
+    expect(hubProtocolRefusal('createSignature', hubSign(hubLine), HUB_ORIGIN)).toBeNull();
+    expect(hubProtocolRefusal('getPublicKey', { protocolID: [2, 'bwalletx id sign in'] }, HUB_ORIGIN)).toBeNull();
+    for (const t of [
+      hubLine.replace('id.bwalletx.com', 'evil.example'),
+      `${hubLine}\nPay`,
+      'Sign in to id.bwalletx.com - challenge abcdefgh12 - 2026-12-04T12:00:00Z',
+      msg(HUB_ORIGIN),
+    ])
+      expect(hubProtocolRefusal('createSignature', hubSign(t), HUB_ORIGIN), t).toMatch(/does not name/);
+    expect(hubProtocolRefusal('createSignature', { ...hubSign(hubLine), hashToDirectlySign: [1] }, HUB_ORIGIN)).toMatch(/sign its text/);
+    expect(hubProtocolRefusal('createHmac', hubSign(hubLine), HUB_ORIGIN)).toMatch(/sign its text/);
+    // Look-alike origins are not the hub.
+    for (const o of ['http://id.bwalletx.com', 'https://id.bwalletx.com.evil.example', 'https://bwalletx.com', A])
+      expect(hubProtocolRefusal('createSignature', hubSign(hubLine), o), o).toMatch(/belongs to/);
+    // Other protocols are untouched.
+    expect(hubProtocolRefusal('createSignature', signIn(msg(A)), A)).toBeNull();
   });
 });

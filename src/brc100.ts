@@ -654,6 +654,36 @@ const originOf = (v: string) => {
   }
 };
 
+/**
+ * The bWalletX sign-on hub's own protocol (id.bwalletx.com, bitcoin-corp/bwalletx-id lib/hub.ts). One signature under
+ * it signs the account in to EVERY b*X site, so no other site may use it at all: any call naming it from another
+ * origin is refused, and from the hub a signature is made only over the hub's own line, exactly
+ * "Sign in to id.bwalletx.com · challenge <nonce> · <ISO time>". Case and outer spaces are ignored in the name, as
+ * the SDK ignores them when deriving the key.
+ */
+export const HUB_ORIGIN = 'https://id.bwalletx.com';
+const HUB_PROTOCOL = 'bwalletx id sign in';
+const HUB_LINE =
+  /^Sign in to id\.bwalletx\.com · challenge [A-Za-z0-9_-]{8,128} · \d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+export const hubProtocolRefusal = (call: string, args: unknown, requestOrigin: string): string | null => {
+  const p = (args as { protocolID?: unknown } | null)?.protocolID;
+  if (!Array.isArray(p) || typeof p[1] !== 'string' || p[1].trim().toLowerCase() !== HUB_PROTOCOL) return null;
+  if (originOf(requestOrigin) !== HUB_ORIGIN) return `the sign-on hub protocol belongs to ${HUB_ORIGIN} only`;
+  if (call !== 'createSignature' && call !== 'createHmac') return null;
+  const a = args as { data?: unknown; hashToDirectlySign?: unknown };
+  if (call === 'createHmac' || a.hashToDirectlySign !== undefined) return 'a hub sign-in must sign its text';
+  const d = a.data;
+  if (!Array.isArray(d) || !d.length || d.length > 2048 || !d.every((b) => Number.isInteger(b) && b >= 0 && b <= 255))
+    return 'the hub sign-in text could not be read';
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(d as number[]));
+  } catch {
+    return 'the hub sign-in text could not be read';
+  }
+  return HUB_LINE.test(text) ? null : 'the hub sign-in text does not name id.bwalletx.com';
+};
+
 /** Why this sign-in must not be signed for `requestOrigin`, or null. Fails closed on anything it can't read. */
 export const signInBindingRefusal = (args: unknown, requestOrigin: string): string | null => {
   const a = (args ?? {}) as { data?: unknown; hashToDirectlySign?: unknown };
@@ -1124,6 +1154,11 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
 
   const run = async (res: ServerResponse, call: string, args: Record<string, unknown>, host: string, origin: string, ctx: Ctx) => {
     let sats = 0;
+    const hubWhy = hubProtocolRefusal(call, args, origin);
+    if (hubWhy) {
+      say(`refused ${host} ${call}: ${hubWhy}`);
+      return send(res, 400, refusal(`bwalletx serve: ${hubWhy}`), origin);
+    }
     if (isSignInCall(call, args)) {
       const why = signInBindingRefusal(args, origin);
       if (why) {
