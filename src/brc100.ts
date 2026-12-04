@@ -568,6 +568,11 @@ export type ServeOptions = {
    */
   allowTokenTransfers?: boolean;
   /**
+   * Identity keys of the servers the one allowed site may log in to (BRC-103/104). A login signature names no
+   * site, only the server's key, so it is made only for a key the owner listed. None listed: no login signatures.
+   */
+  loginKeys?: string[];
+  /**
    * Ask the owner to approve a new site: shows the origin and the 8-digit comparison code, resolves y/N.
    * Without it every pairing request is refused (no site can get a token).
    */
@@ -598,13 +603,114 @@ export const SERVE_MAX_FEE_SATS = 10_000;
 /**
  * BRC-103/104 mutual-auth signatures and nonces. Keys are derived per counterparty, not per site, so an
  * allowed site could ask for a login signature addressed to ANOTHER site's server and relay it. Those are
- * only signed when serve allows a single origin, so the requester is the only site the login can be for.
+ * only signed when serve allows a single origin, and only towards a server key the owner listed
+ * (loginKeys): otherwise that one site could name any server as counterparty and relay the login.
  */
 const AUTH_PROTOCOLS = new Set(['auth message signature', 'server hmac']);
 export const isAuthProtocolCall = (call: string, args: unknown) => {
   if (!['createSignature', 'createHmac'].includes(call)) return false;
   const p = (args as { protocolID?: unknown } | null)?.protocolID;
   return Array.isArray(p) && typeof p[1] === 'string' && AUTH_PROTOCOLS.has(p[1].trim().toLowerCase());
+};
+
+/** Why this BRC-103 call must not be made, or null. The site's own nonce (an HMAC to ourselves) is always fine. */
+export const loginKeyRefusal = (call: string, args: unknown, loginKeys: ReadonlySet<string>): string | null => {
+  const a = (args ?? {}) as { protocolID?: unknown[]; counterparty?: unknown };
+  const nonce = call === 'createHmac' && String(a.protocolID?.[1]).trim().toLowerCase() === 'server hmac';
+  if (nonce && (a.counterparty === undefined || a.counterparty === 'self')) return null;
+  if (typeof a.counterparty === 'string' && loginKeys.has(a.counterparty.toLowerCase())) return null;
+  return `login (BRC-103) signatures are only made for a server key you listed; restart with --login-key ${typeof a.counterparty === 'string' ? a.counterparty.slice(0, 66) : '<server identity key>'} if you trust it`;
+};
+
+/** Plain http is only for this machine: pairing is by host name, so http://x would share https://x's slot. */
+export const insecureOrigin = (origin: string) => {
+  try {
+    const u = new URL(origin);
+    return u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * "Sign in with bWalletX" protocols (b-Aware 28 Oct 2026, hilmiadi677 H-1). Their keys are per protocol, not per
+ * site, so with several sites allowed one paired site could ask for a sign-in signature over ANOTHER site's
+ * challenge and replay it there. A sign-in is signed only when its text names the requesting origin and no other.
+ */
+const SIGN_IN_PROTOCOLS = new Set(['bwallet sign in', 'bwalletx access']);
+export const isSignInCall = (call: string, args: unknown) => {
+  if (!['createSignature', 'createHmac'].includes(call)) return false;
+  const p = (args as { protocolID?: unknown } | null)?.protocolID;
+  return Array.isArray(p) && typeof p[1] === 'string' && SIGN_IN_PROTOCOLS.has(p[1].trim().toLowerCase());
+};
+
+/** The web origin of `v`, or null. A bare "localhost:3000" parses as a URL with an opaque origin: that is none. */
+const originOf = (v: string) => {
+  try {
+    const u = new URL(v);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.origin.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The bWalletX sign-on hub's own protocol (id.bwalletx.com, bitcoin-corp/bwalletx-id lib/hub.ts). One signature under
+ * it signs the account in to EVERY b*X site, so no other site may use it at all: any call naming it from another
+ * origin is refused, and from the hub a signature is made only over the hub's own line, exactly
+ * "Sign in to id.bwalletx.com · challenge <nonce> · <ISO time>". Case and outer spaces are ignored in the name, as
+ * the SDK ignores them when deriving the key.
+ */
+export const HUB_ORIGIN = 'https://id.bwalletx.com';
+const HUB_PROTOCOL = 'bwalletx id sign in';
+const HUB_LINE =
+  /^Sign in to id\.bwalletx\.com · challenge [A-Za-z0-9_-]{8,128} · \d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+export const hubProtocolRefusal = (call: string, args: unknown, requestOrigin: string): string | null => {
+  const p = (args as { protocolID?: unknown } | null)?.protocolID;
+  if (!Array.isArray(p) || typeof p[1] !== 'string' || p[1].trim().toLowerCase() !== HUB_PROTOCOL) return null;
+  if (originOf(requestOrigin) !== HUB_ORIGIN) return `the sign-on hub protocol belongs to ${HUB_ORIGIN} only`;
+  if (call !== 'createSignature' && call !== 'createHmac') return null;
+  const a = args as { data?: unknown; hashToDirectlySign?: unknown };
+  if (call === 'createHmac' || a.hashToDirectlySign !== undefined) return 'a hub sign-in must sign its text';
+  const d = a.data;
+  if (!Array.isArray(d) || !d.length || d.length > 2048 || !d.every((b) => Number.isInteger(b) && b >= 0 && b <= 255))
+    return 'the hub sign-in text could not be read';
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(d as number[]));
+  } catch {
+    return 'the hub sign-in text could not be read';
+  }
+  return HUB_LINE.test(text) ? null : 'the hub sign-in text does not name id.bwalletx.com';
+};
+
+/** Why this sign-in must not be signed for `requestOrigin`, or null. Fails closed on anything it can't read. */
+export const signInBindingRefusal = (args: unknown, requestOrigin: string): string | null => {
+  const a = (args ?? {}) as { data?: unknown; hashToDirectlySign?: unknown };
+  if (a.hashToDirectlySign !== undefined) return 'a sign-in must sign its text, not a hash';
+  const d = a.data;
+  if (!Array.isArray(d) || !d.length || d.length > 64 * 1024 || !d.every((b) => Number.isInteger(b) && b >= 0 && b <= 255))
+    return 'the sign-in text could not be read';
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(d as number[]));
+  } catch {
+    return 'the sign-in text could not be read';
+  }
+  const want = originOf(requestOrigin);
+  if (!want) return 'the requesting site has no origin';
+  const wantHost = new URL(want).host;
+  // Every "Origin" line counts, and must be exactly the origin: one with anything else on it is refused, never skipped
+  // (a lenient reader on the other side might still take it). Split first: a multiline regex over \s* is quadratic.
+  const origins = text.split(/[\n\r\u2028\u2029]/).flatMap((line) => {
+    const m = /^origin\s*:(.*)$/i.exec(line.trim());
+    return m ? [m[1].trim().toLowerCase().replace(/\/$/, '')] : [];
+  });
+  const hosts = [...text.matchAll(/\bsign ?in to (\S+)/gi)].map((m) => m[1].toLowerCase());
+  if (!origins.length) return `the sign-in text does not name ${want}`;
+  if (origins.some((o) => o !== want) || hosts.some((h) => h !== wantHost))
+    return `this sign-in is for another site, not ${want}`;
+  return null;
 };
 
 /** Serve a wallet over the BRC-100 HTTP JSON substrate. Resolves once listening. */
@@ -618,6 +724,8 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
   const budget = o.sessionBudgetUsd ?? SERVE_SESSION_BUDGET_USD;
   let sessionSpentUsd = 0;
   const singleSite = allowed.size === 1;
+  const loginKeys = new Set((o.loginKeys ?? []).map((k) => k.toLowerCase()));
+  if ([...loginKeys].some((k) => !/^0[23][0-9a-f]{64}$/.test(k))) throw new Error('bwalletx serve: --login-key takes a server identity key (66 hex characters)');
   const say = o.onEvent ?? (() => undefined);
   const arc = o.arc ?? relayToArc;
   const price = o.usdPerBsv ?? bsvUsd;
@@ -967,7 +1075,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     }
     const origin = String(req.headers.origin ?? req.headers.originator ?? '');
     const host = hostOf(origin);
-    const ok = host && allowed.has(host);
+    const ok = host && allowed.has(host) && !insecureOrigin(origin);
     if (req.method === 'OPTIONS') {
       res.writeHead(ok ? 204 : 403, {
         ...(ok && {
@@ -1046,6 +1154,18 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
 
   const run = async (res: ServerResponse, call: string, args: Record<string, unknown>, host: string, origin: string, ctx: Ctx) => {
     let sats = 0;
+    const hubWhy = hubProtocolRefusal(call, args, origin);
+    if (hubWhy) {
+      say(`refused ${host} ${call}: ${hubWhy}`);
+      return send(res, 400, refusal(`bwalletx serve: ${hubWhy}`), origin);
+    }
+    if (isSignInCall(call, args)) {
+      const why = signInBindingRefusal(args, origin);
+      if (why) {
+        say(`refused ${host} ${call}: ${why}`);
+        return send(res, 400, refusal(`bwalletx serve: ${why}`), origin);
+      }
+    }
     let reservedUsd = 0;
     if (!w.paired) {
       const why = localCheck(call, args, host);
@@ -1057,6 +1177,13 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     if (isAuthProtocolCall(call, args) && !singleSite) {
       say(`refused ${host} ${call}: login signatures need serve to allow exactly one site`);
       return send(res, 400, refusal('bwalletx serve: login (BRC-103) signatures are only made when one site is allowed; restart with a single --origin'), origin);
+    }
+    if (isAuthProtocolCall(call, args)) {
+      const why = loginKeyRefusal(call, args, loginKeys);
+      if (why) {
+        say(`refused ${host} ${call}: ${why}`);
+        return send(res, 400, refusal(`bwalletx serve: ${why}`), origin);
+      }
     }
     if (call === 'createAction') {
       const a = args as unknown as CreateActionArgs;
