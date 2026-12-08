@@ -7,6 +7,7 @@ import { buildPurchase, marketFeeSats, verifyPurchase } from './buy.js';
 import { getPassphrase } from './passphrase.js';
 import { gateAction } from './gate.js';
 import { callPhone } from './paired.js';
+import { DIRECTORY_LINE, NotOfferedError, isDirectoryOnly, notOffered } from './directoryOnly.js';
 
 // ---- paired accounts: the phone holds the keys and runs its own checks (paired.ts) ----
 type PhoneBalance = { bsv: { sats: number; usd: number | null }; tokens: { id: string; sym?: string; amount: string; dec?: number }[]; paper: unknown };
@@ -118,6 +119,8 @@ export async function balance(account?: string) {
   const [usd, sats, toks] = await Promise.all([bsvUsd(), bsvBalanceSats(a.payAddress), tokenBalances(a.ordAddress)]);
   const tokens = await Promise.all(
     toks.slice(0, 20).map(async (t) => {
+      // A directory-only token (directoryOnly.ts, $SCAMMERS): its balance only, never a price or a USD value.
+      if (isDirectoryOnly(t.id)) return { ...t, priceUsd: null, valueUsd: null, note: DIRECTORY_LINE };
       const p = await tokenPrice(t.id).catch(() => null);
       return { ...t, priceUsd: p?.floorUsdPerToken ?? null, valueUsd: p?.floorUsdPerToken != null ? p.floorUsdPerToken * t.amount : null };
     }),
@@ -137,6 +140,8 @@ export async function balance(account?: string) {
 }
 
 export const price = (tokenId: string) => {
+  // A directory-only token (directoryOnly.ts, $SCAMMERS: Holder Terms 8.3) is never priced: refused before any read.
+  if (isDirectoryOnly(tokenId)) throw new NotOfferedError();
   const id = normTokenId(tokenId);
   if (!TOKEN_ID.test(id)) throw new Error('Token must be a BSV-21 id (txid_vout)');
   return tokenPrice(id);
@@ -185,7 +190,7 @@ async function sendLocked(a: AccountConfig, usd: number, to: string, opts: { pas
   }
 }
 
-export type BuyResult = { ok: boolean; paper?: boolean; dryRun?: boolean; text: string; txid?: string; outpoint?: string; sats?: number };
+export type BuyResult = { ok: boolean; code?: 'NOT_OFFERED'; paper?: boolean; dryRun?: boolean; text: string; txid?: string; outpoint?: string; sats?: number };
 export type BuyOpts = {
   passphrase?: string;
   satsPerKb?: number;
@@ -214,6 +219,8 @@ const parseOutpoint = (o: string) => {
  * verifies every input script locally and broadcasts. See buy.ts.
  */
 export async function buy(tokenId: string, maxUsd: number, account?: string, now = Date.now(), opts: BuyOpts = {}): Promise<BuyResult> {
+  // A directory-only token (directoryOnly.ts, $SCAMMERS): refused before any price, listing, wallet or phone is read.
+  if (isDirectoryOnly(tokenId)) return notOffered();
   const id = normTokenId(tokenId);
   if (!TOKEN_ID.test(id)) throw new Error('Token must be a BSV-21 id (txid_vout)');
   if (!(maxUsd > 0)) throw new Error('--max-usd must be a positive number');

@@ -17,6 +17,7 @@ import * as sell from './sell.js';
 import * as storeBuy from './storeBuy.js';
 import { allStopped, getLoaded, mcpMaxUsdPerCall, resolveAccount } from './store.js';
 import { lowerCap, markUnderMcp, stopAllAgents } from './ownerGate.js';
+import { isDirectoryOnly, notOffered } from './directoryOnly.js';
 
 const json = (v: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(v, null, 2) }] });
 const wrap =
@@ -47,6 +48,8 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
   };
   const server = new McpServer({ name: 'bwalletx', version });
   const account = z.string().optional().describe('Account name (default: the default account)');
+  // Directory-only tokens (directoryOnly.ts, $SCAMMERS: Holder Terms 8.3) are never priced, bought, listed or swapped.
+  const NOT_OFFERED_NOTE = ' Directory-only tokens ($SCAMMERS) are refused with code NOT_OFFERED.';
 
   server.registerTool('accounts', { description: 'List bWalletX agent accounts imported into this CLI, with loaded strategies.' }, wrap(() => act.listAccounts()));
   server.registerTool(
@@ -56,8 +59,8 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
   );
   server.registerTool(
     'price',
-    { description: 'Floor price of a BSV-21 token (USD and sats per token) from live listings.', inputSchema: { tokenId: z.string().describe('BSV-21 id, txid_vout') } },
-    wrap(({ tokenId }: { tokenId: string }) => act.price(tokenId)),
+    { description: 'Floor price of a BSV-21 token (USD and sats per token) from live listings.' + NOT_OFFERED_NOTE, inputSchema: { tokenId: z.string().describe('BSV-21 id, txid_vout') } },
+    wrap(({ tokenId }: { tokenId: string }) => (isDirectoryOnly(tokenId) ? notOffered() : act.price(tokenId))),
   );
   server.registerTool(
     'send',
@@ -72,10 +75,12 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
     'buy',
     {
       description:
-        'Buy a BSV-21 token for at most maxUsd: the cheapest whole buyable 1Sat listing that fits, plus the 1% bWalletX market fee. Gated like send, including the per-call limit (BWALLETX_MCP_MAX_USD, default $5). Paper mode fills on the paper book; live signs and broadcasts (key-file accounts need BWALLETX_PASSPHRASE; paired accounts are signed on the phone).',
+        'Buy a BSV-21 token for at most maxUsd: the cheapest whole buyable 1Sat listing that fits, plus the 1% bWalletX market fee. Gated like send, including the per-call limit (BWALLETX_MCP_MAX_USD, default $5). Paper mode fills on the paper book; live signs and broadcasts (key-file accounts need BWALLETX_PASSPHRASE; paired accounts are signed on the phone).' +
+        NOT_OFFERED_NOTE,
       inputSchema: { tokenId: z.string(), maxUsd: z.number().positive(), account },
     },
     wrap(async ({ tokenId, maxUsd, account: a }: { tokenId: string; maxUsd: number; account?: string }) => {
+      if (isDirectoryOnly(tokenId)) return notOffered();
       const refused = overLimit(maxUsd, 'buys');
       if (refused) return refused;
       const name = resolveAccount(a).name;
@@ -91,7 +96,8 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
     'list_for_sale',
     {
       description:
-        "List an ordinal, OpNS name or BSV-21 token output from a key-file account's BRC-100 wallet on the 1Sat order book (OrdLock v2), like `bwalletx list`. Gated as a $0 \"list\" action (kill switch, rate limit, strategy rules); paper mode refuses. dryRun builds only. Needs BWALLETX_PASSPHRASE (it opens the wallet, even for dryRun). Paired accounts are refused.",
+        "List an ordinal, OpNS name or BSV-21 token output from a key-file account's BRC-100 wallet on the 1Sat order book (OrdLock v2), like `bwalletx list`. Gated as a $0 \"list\" action (kill switch, rate limit, strategy rules); paper mode refuses. dryRun builds only. Needs BWALLETX_PASSPHRASE (it opens the wallet, even for dryRun). Paired accounts are refused." +
+        NOT_OFFERED_NOTE,
       inputSchema: { outpoint, priceSats: z.number().int().positive(), amount: z.string().optional().describe('BSV-21 only: tokens to list from the output (default all)'), account, dryRun },
     },
     wrap(async (o: { outpoint: string; priceSats: number; amount?: string; account?: string; dryRun?: boolean }) => needPass(o.dryRun) ?? sell.listForSale(o)),
@@ -110,7 +116,8 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
     'buy_listing',
     {
       description:
-        'Buy one 1Sat listing (ordinal or BSV-21) by its outpoint with the account\'s BRC-100 wallet, like `bwalletx buy-listing`: seller price + 1% bWalletX market fee (+ overlay fee for tokens). Gated like buy; maxUsd (default and at most the per-call limit, BWALLETX_MCP_MAX_USD, $5) refuses anything dearer. dryRun builds only.',
+        'Buy one 1Sat listing (ordinal or BSV-21) by its outpoint with the account\'s BRC-100 wallet, like `bwalletx buy-listing`: seller price + 1% bWalletX market fee (+ overlay fee for tokens). Gated like buy; maxUsd (default and at most the per-call limit, BWALLETX_MCP_MAX_USD, $5) refuses anything dearer. dryRun builds only.' +
+        NOT_OFFERED_NOTE,
       inputSchema: { outpoint, maxUsd: z.number().positive().optional(), account, dryRun },
     },
     wrap(async (o: { outpoint: string; maxUsd?: number; account?: string; dryRun?: boolean }) => {

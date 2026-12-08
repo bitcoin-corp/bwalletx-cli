@@ -39,6 +39,7 @@ import {
 } from '@1sat/actions';
 import { LockingScript, P2PKH, PublicKey, Transaction, type CreateActionArgs, type CreateActionOutput, type Script, type WalletInterface, type WalletOutput } from '@bsv/sdk';
 import { MARKET_FEE_ADDRESS, MARKET_FEE_RATE, marketFeeSats } from './buy.js';
+import { assertNotDirectoryOnly, isDirectoryOnly, notOffered } from './directoryOnly.js';
 import { gateAction } from './gate.js';
 import { bsvUsd, outpointUnspent, overlayFee } from './market.js';
 import { allStopped, appendLog, home, readJsonFile, writeJsonFile } from './store.js';
@@ -62,6 +63,8 @@ export const cancelKeyID = (tokenId: string) => `ordlock-${tokenId.replace('.', 
 
 /** The 1Sat BSV-21 listing script: transfer inscription wrapped around an OrdLock v2 (bWalletX sell.ts). */
 export function buildListingScript(tokenId: string, amount: bigint, cancelAddress: string, payAddress: string, priceSats: number): LockingScript {
+  // Every CLI token listing is built here: a directory-only token (directoryOnly.ts, $SCAMMERS) is never listed.
+  assertNotDirectoryOnly(tokenId);
   if (!(priceSats >= 1) || !Number.isInteger(priceSats)) throw new Error('Price must be a whole number of sats (at least 1)');
   if (amount <= 0n) throw new Error('Amount must be positive');
   const ordLock = OrdLockV2.lock(cancelAddress, payAddress, priceSats);
@@ -266,7 +269,7 @@ let depsOverride: Partial<SellDeps> | null = null;
 export const setSellDeps = (d: Partial<SellDeps> | null) => (depsOverride = d);
 const deps = (): SellDeps => ({ ...defaultDeps(), ...(depsOverride ?? {}) }) as SellDeps;
 
-export type SellResult = { ok: boolean; text: string; dryRun?: boolean; txid?: string; outpoint?: string; built?: BuiltTx; sats?: number };
+export type SellResult = { ok: boolean; code?: 'NOT_OFFERED'; text: string; dryRun?: boolean; txid?: string; outpoint?: string; built?: BuiltTx; sats?: number };
 type Confirm = (q: string) => Promise<boolean>;
 const fmtUsd = (n: number) => (n >= 0.01 ? `$${n.toFixed(2)}` : `$${n.toPrecision(3)}`);
 
@@ -329,6 +332,8 @@ export async function listForSale(o: ListOpts): Promise<SellResult> {
   try {
     const own = await findOwned(acct.ctx, op.dot);
     if (!own) return { ok: false, text: `${op.us} is not in ${acct.name}'s wallet (ordinals, OpNS names or BSV-21 tokens)` };
+    // A directory-only token (directoryOnly.ts, $SCAMMERS: Holder Terms 8.3): refused before any price is read.
+    if (own.kind === 'token' && isDirectoryOnly(own.token.id)) return notOffered();
     if (own.listed) return { ok: false, text: `${op.us} is already listed (bwalletx unlist ${op.us})` };
     const rate = await d.rate().catch(() => 0);
     const priceText = `${o.priceSats.toLocaleString()} sats${rate ? ` (≈ ${fmtUsd((o.priceSats / 1e8) * rate)})` : ''}`;
@@ -455,6 +460,8 @@ export async function myListings(account?: string): Promise<{ account: string; l
     const rate = await d.rate().catch(() => 0);
     const usdOf = (s: number | null) => (s != null && rate ? (s / 1e8) * rate : null);
     const out: MyListing[] = [];
+    // A directory-only token (directoryOnly.ts, $SCAMMERS): an old listing still shows (so it can be unlisted), with no price.
+    const noPrice = (x: MyListing) => (x.token && isDirectoryOnly(x.token.id) ? { ...x, priceSats: null, priceUsd: null } : x);
     for (const basket of [ORDINALS_BASKET, OPNS_BASKET]) {
       const r = await acct.ctx.wallet.listOutputs({ basket, includeTags: true, includeCustomInstructions: true, limit: 10_000 }, 'bwalletx-cli');
       for (const x of r.outputs.filter(isListed)) {
@@ -482,6 +489,7 @@ export async function myListings(account?: string): Promise<{ account: string; l
       if (out.some((x) => sameOutpoint(x.outpoint, rec.outpoint))) continue;
       out.push({ outpoint: rec.outpoint, kind: 'token', priceSats: rec.priceSats, priceUsd: usdOf(rec.priceSats), token: { id: rec.tokenId, amount: rec.amount, ...(rec.sym && { sym: rec.sym }) }, status: 'unknown' });
     }
+    out.splice(0, out.length, ...out.map(noPrice));
     await Promise.all(
       out.map(async (x) => {
         x.status = await d.unspent(x.outpoint).then(
@@ -510,6 +518,8 @@ export async function buyListing(o: BuyListingOpts): Promise<SellResult> {
   if (!out) return { ok: false, text: `${op.us}: no such output` };
   const l = decodeAnyListing(out.lockingScript);
   if (!l) return { ok: false, text: `${op.us} is not a 1Sat OrdLock listing` };
+  // A directory-only token (directoryOnly.ts, $SCAMMERS): refused before any price, fee or wallet is read.
+  if (l.token && isDirectoryOnly(l.token.id)) return notOffered();
   if (!(await d.unspent(op.us))) return { ok: false, text: `${op.us} was already bought or cancelled` };
   const fee = marketFeeSats(l.priceSats);
   const ov = l.token ? await d.overlayFee(l.token.id).catch(() => null) : null;

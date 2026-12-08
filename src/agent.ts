@@ -8,6 +8,7 @@ import { buy } from './actions.js';
 import { price } from './actions.js';
 import { TOKEN_ID, normTokenId } from './market.js';
 import { allStopped, appendLog, getLoaded, resolveAccount } from './store.js';
+import { DIRECTORY_ONLY_REFUSAL, isDirectoryOnly } from './directoryOnly.js';
 
 export type TickLine = { at: number; text: string };
 
@@ -24,6 +25,11 @@ export async function agentTick(account: string, now = Date.now()): Promise<Tick
   const ids = r.tokens.map(normTokenId).filter((t) => TOKEN_ID.test(t));
   if (!ids.length) return say('Strategy names tickers only; the CLI agent needs BSV-21 ids (txid_vout) in rules.tokens'), out;
   for (const id of ids) {
+    // A directory-only token (directoryOnly.ts, $SCAMMERS): never priced or bought by an agent.
+    if (isDirectoryOnly(id)) {
+      say(`${id.slice(0, 8)}: ${DIRECTORY_ONLY_REFUSAL}`);
+      continue;
+    }
     try {
       const p = await price(id);
       const name = p.sym ?? id.slice(0, 8);

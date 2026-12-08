@@ -314,6 +314,14 @@ scripts. Each one passes the gate: `buy-listing` with its full dollar cost, and 
 against a wallet that records the `createAction` it is asked for and refuses it. You see the inputs and outputs
 it would have made, and nothing is signed or broadcast. A dry run still opens the wallet, so it asks for the passphrase.
 
+### Directory-only tokens ($SCAMMERS)
+
+$SCAMMERS (`1d468d38…c479_0`) is The Bitcoin Corporation Ltd's own token (Holder Terms clause 8.3). The CLI and its
+MCP tools never price, buy, list or swap it: `price`, `buy`, `list`, `buy-listing`, `agent run` and the matching MCP
+tools refuse it with "This token is not offered in this app, or to the public." (code `NOT_OFFERED`) before any price,
+listing or wallet is read. `balance` and `listings` show it with no price ("Not priced"). `send`, `unlist` and
+balances keep working. Holders may trade it with each other in chat rooms. The list lives in `src/directoryOnly.ts`.
+
 ## OpNS: mint whole name lists unattended
 
 ```bash
