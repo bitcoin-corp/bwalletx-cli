@@ -11,6 +11,7 @@
  */
 import { BSV21, OrdLock, OrdLockV2 } from '@1sat/templates';
 import { LockingScript, P2PKH, PrivateKey, SatoshisPerKilobyte, Spend, Transaction, Utils } from '@bsv/sdk';
+import { assertNotDirectoryOnly } from './directoryOnly.js';
 
 /** bWalletX marketplace fee address (public receive address) and rate: same as the app's Market tab (src/mobile/market/fee.ts). */
 export const MARKET_FEE_ADDRESS = '192nuX6cz81MH3T2gwsam3FxYoDrvzDYpU';
@@ -55,6 +56,8 @@ export function decodeListing(listingTx: Transaction, vout: number, tokenId: str
 }
 
 export async function buildPurchase(p: PurchaseInput): Promise<Transaction> {
+  // Every CLI token purchase is built here: a directory-only token (directoryOnly.ts, $SCAMMERS) never is.
+  assertNotDirectoryOnly(p.tokenId);
   const { amount, payout } = decodeListing(p.listingTx, p.listingVout, p.tokenId);
   const key = PrivateKey.fromWif(p.payWif);
   const payAddress = key.toAddress();

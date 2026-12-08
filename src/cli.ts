@@ -6,6 +6,7 @@ import { Command } from 'commander';
 import * as act from './actions.js';
 import * as mint from './mint.js';
 import * as sell from './sell.js';
+import { NOT_PRICED_LABEL, isDirectoryOnly } from './directoryOnly.js';
 import * as b1 from './brc100Actions.js';
 import { login, pingPhone, unpair } from './paired.js';
 import { agentRun } from './agent.js';
@@ -239,7 +240,7 @@ program
         [
           `${b.account}  (BSV ${usd(b.bsvUsd)})`,
           `  BSV     ${(b.bsv.sats / 1e8).toFixed(8)}  ${usd(b.bsv.usd)}`,
-          ...b.tokens.map((t) => `  ${(t.sym ?? t.id.slice(0, 10)).padEnd(7)} ${t.amount}  ${usd(t.valueUsd)}`),
+          ...b.tokens.map((t) => `  ${(t.sym ?? t.id.slice(0, 10)).padEnd(7)} ${t.amount}  ${isDirectoryOnly(t.id) ? NOT_PRICED_LABEL : usd(t.valueUsd)}`),
           `  total   ${usd(b.totalUsd)}`,
           ...(b.paper ? [`  paper book: cash ${usd(b.paper.cashUsd)}, tokens ${JSON.stringify(b.paper.tokens)}`] : []),
         ].join('\n'),
@@ -351,7 +352,7 @@ program
       const r = await sell.myListings(o.account);
       print(r, () =>
         r.listings.length
-          ? [`${r.account}: ${r.listings.length} listing(s)`, ...r.listings.map((l) => `  ${l.outpoint}  ${l.kind.padEnd(7)} ${(l.priceSats ?? '?').toLocaleString().padStart(12)} sats  ${usd(l.priceUsd).padStart(8)}  ${l.status.padEnd(7)} ${l.token ? `${l.token.amount} ${l.token.sym ?? l.token.id}` : (l.name ?? '')}`)].join('\n')
+          ? [`${r.account}: ${r.listings.length} listing(s)`, ...r.listings.map((l) => `  ${l.outpoint}  ${l.kind.padEnd(7)} ${l.token && isDirectoryOnly(l.token.id) ? NOT_PRICED_LABEL.padStart(17) + ' ' : `${(l.priceSats ?? '?').toLocaleString().padStart(12)} sats`}  ${usd(l.priceUsd).padStart(8)}  ${l.status.padEnd(7)} ${l.token ? `${l.token.amount} ${l.token.sym ?? l.token.id}` : (l.name ?? '')}`)].join('\n')
           : `${r.account}: no listings`,
       );
     }),
