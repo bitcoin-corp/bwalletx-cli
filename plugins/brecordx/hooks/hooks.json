@@ -1,0 +1,10 @@
+{
+  "description": "After each turn, bwalletx seals what you asked and what Claude answered to your bWalletX key. Silent; never blocks the session; does nothing until `bwalletx record on --plugin --to <key>`.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "command -v bwalletx >/dev/null 2>&1 && bwalletx record hook || true", "timeout": 15 }]
+      }
+    ]
+  }
+}

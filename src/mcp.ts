@@ -18,6 +18,7 @@ import * as storeBuy from './storeBuy.js';
 import { allStopped, getLoaded, mcpMaxUsdPerCall, resolveAccount } from './store.js';
 import { lowerCap, markUnderMcp, stopAllAgents } from './ownerGate.js';
 import { isDirectoryOnly, notOffered } from './directoryOnly.js';
+import * as rec from './record/actions.js';
 
 const json = (v: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(v, null, 2) }] });
 const wrap =
@@ -284,6 +285,28 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
     'serve_status',
     { description: 'Whether something is listening on the `bwalletx serve` BRC-100 port (default 3321) (read-only). Starting/stopping serve is a human step.', inputSchema: { port: z.number().int().positive().max(65535).optional() } },
     wrap(({ port }: { port?: number }) => b1.serveStatus(port ?? 3321)),
+  );
+  // bRecordX: report on and pause the Claude Code recorder. Turning it on, or changing whose key records are sealed
+  // to, is a human step (`bwalletx record on`): an agent must never be able to send your records to another key.
+  server.registerTool(
+    'record_status',
+    { description: 'bRecordX: is Claude Code recording on (every turn sealed so only your bWalletX can open it), whose key, how many records, the folder (read-only).' },
+    wrap(() => rec.recordStatus()),
+  );
+  server.registerTool(
+    'record_list',
+    { description: 'bRecordX: the newest sealed records (time, size, file). The text is sealed; open records on brecordx.com with your wallet.', inputSchema: { n: z.number().int().min(1).max(500).optional() } },
+    wrap(({ n }: { n?: number }) => rec.recordList(n ?? 20)),
+  );
+  server.registerTool(
+    'record_pause',
+    { description: 'bRecordX: stop recording Claude Code turns until record_resume (or `bwalletx record resume`). Use when the person asks not to record.' },
+    wrap(() => rec.recordPause()),
+  );
+  server.registerTool(
+    'record_resume',
+    { description: 'bRecordX: record again after a pause. Only when the person asks for it.' },
+    wrap(() => rec.recordResume()),
   );
   return server;
 }

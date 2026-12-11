@@ -1,0 +1,13 @@
+{
+  "name": "bwalletx",
+  "owner": { "name": "The Bitcoin Corporation", "url": "https://bwalletx.com" },
+  "metadata": { "description": "Claude Code plugins from the bWalletX family" },
+  "plugins": [
+    {
+      "name": "brecordx",
+      "source": "./plugins/brecordx",
+      "description": "bRecordX: seal every Claude Code turn, what you asked and what it answered, so only your bWalletX can open it.",
+      "homepage": "https://brecordx.com"
+    }
+  ]
+}
