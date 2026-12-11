@@ -1,7 +1,7 @@
 /**
  * Directory-only tokens: the CLI and its MCP tools never price, buy, list or swap them.
  *
- * $SCAMMERS is The Bitcoin Corporation Ltd's own token (RB, 4 Dec and 8 Dec 2026; Holder Terms clause 8.3). bCorp's
+ * $SCAMMERS is The Bitcoin Corporation Ltd's own token (its Holder Terms, clause 8.3). The issuer's
  * software must never show, set, quote or recommend a price for it, take orders, list it for sale, keep an order
  * book, match buyers and sellers, offer a swap, or buy or sell it for anyone. People trade it person to person in chat
  * rooms, outside our software.
