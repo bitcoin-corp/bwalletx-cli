@@ -337,6 +337,46 @@ at $1 / $5 / $15 by length. Resumable (`~/.bwalletx/opns-batch-<account>.json`),
 Ctrl-C stops cleanly. Proof of work runs on worker threads. The covenant code is shared with bWalletX
 (`src/opns/opns*.ts`, copied with attribution). Owner runbook: [docs/OPNS-HEADLESS.md](docs/OPNS-HEADLESS.md).
 
+## bRecordX: record Claude Code to your key
+
+Every Claude Code turn, what you typed and the text Claude wrote back, sealed so only your bWalletX can open it
+([brecordx.com](https://brecordx.com)).
+
+```bash
+npm i -g bwalletx
+bwalletx record on --to <your identity key>   # brecordx.com shows your key, with this line ready to copy
+bwalletx record status                        # on? whose key? how many records?
+bwalletx record list                          # newest records (sealed)
+bwalletx record pause | resume                # stop for a while; turns said while paused are never recorded
+bwalletx record off                           # remove the hook; records stay
+```
+
+`record on` adds one Stop hook to `~/.claude/settings.json` (`CLAUDE_CONFIG_DIR` moves it), keeping everything else
+and saving a backup next to it. It takes effect in new sessions. After each turn the hook:
+
+1. reads only what is new in the session transcript: your prompts and Claude's text. Tool calls and their output,
+   thinking, subagents, hook messages and compaction summaries are left out;
+2. takes out API keys, tokens and `secret = …` values, and **refuses the whole turn** if it holds a recovery phrase,
+   a WIF private key or an xprv (logged as "not recorded", never the text);
+3. seals the turn to your identity key and saves it as `~/.bwalletx/records/<day>/<time>-<id>.brx.json` (mode 600).
+
+The CLI never has your private key. Each record is sealed with BRC-2 encryption from a fresh one-time key to your
+identity key (protocol `[2, "brecordx"]`, a fresh keyID); the one-time key is thrown away, so only your wallet can open
+it: `decrypt({ protocolID: [2, "brecordx"], keyID, counterparty: sender })`. Open records on brecordx.com by dropping
+the files on the page with that wallet connected. The hook prints nothing, always exits 0 and gives up after 10 s:
+recording never slows or stops a session. Problems go to `~/.bwalletx/records/errors.log` and show in `record status`.
+
+Or as a Claude Code plugin (it runs the same hook):
+
+```text
+/plugin marketplace add bitcoin-corp/bwalletx-cli
+/plugin install brecordx@bwalletx
+bwalletx record on --plugin --to <your identity key>
+```
+
+From MCP an agent can check (`record_status`, `record_list`) and pause or resume recording, but never turn it on or
+change whose key records are sealed to.
+
 ## MCP
 
 Tools (reads are free; anything that spends passes the gate above, paper mode never signs, live key-file

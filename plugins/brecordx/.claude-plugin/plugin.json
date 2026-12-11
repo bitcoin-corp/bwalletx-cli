@@ -1,0 +1,10 @@
+{
+  "name": "brecordx",
+  "version": "0.1.0",
+  "description": "bRecordX: seal every Claude Code turn, what you asked and what it answered, so only your bWalletX can open it. Needs the bwalletx CLI: npm i -g bwalletx, then bwalletx record on --plugin --to <your identity key>.",
+  "author": { "name": "The Bitcoin Corporation", "url": "https://bwalletx.com" },
+  "homepage": "https://brecordx.com",
+  "repository": "https://github.com/bitcoin-corp/bwalletx-cli",
+  "license": "MIT",
+  "keywords": ["bsv", "bitcoin", "bwalletx", "record", "encryption"]
+}

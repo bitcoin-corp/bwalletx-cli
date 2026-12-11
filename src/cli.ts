@@ -914,6 +914,86 @@ opns
     }),
   );
 
+// bRecordX (brecordx.com): seal every Claude Code turn, what you asked and what it answered, to your key.
+const rec = program.command('record').description('bRecordX: seal every Claude Code turn (what you asked, what it answered) so only your bWalletX can open it');
+const short = (k: string | null) => (k ? `${k.slice(0, 8)}…${k.slice(-6)}` : '—');
+rec
+  .command('on')
+  .description('start recording Claude Code: adds a Stop hook to ~/.claude/settings.json (a backup is kept)')
+  .option('--to <identityKey>', 'your bWalletX identity key (brecordx.com shows it, with this command ready to copy)')
+  .option('-a, --account <name>', "or: an imported account's identity key")
+  .option('--plugin', 'you installed the bRecordX Claude Code plugin: only set the key, leave settings.json alone')
+  .action(
+    run(async (o: { to?: string; account?: string; plugin?: boolean }) => {
+      const r = (await import('./record/actions.js')).recordOn(o);
+      print(r, () =>
+        [
+          `Recording Claude Code. Every turn is sealed to ${short(r.owner)} and saved in ${r.folder}`,
+          r.changedOwner ? 'Note: records from now on go to this new key; earlier ones stay sealed to the old one.' : '',
+          `Open them on https://brecordx.com with that wallet. Pause: bwalletx record pause · Stop: bwalletx record off`,
+          'Takes effect in new Claude Code sessions (or after /hooks in an open one).',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      );
+    }),
+  );
+rec
+  .command('off')
+  .description('stop recording: removes the hook (records already made stay)')
+  .action(
+    run(async () => {
+      const r = (await import('./record/actions.js')).recordOff();
+      print(r, () => (r.removed ? `Recording is off. Your records stay in ${r.folder}` : 'Recording was not on.'));
+    }),
+  );
+rec
+  .command('pause')
+  .description('keep the hook but record nothing until `resume`')
+  .action(run(async () => print((await import('./record/actions.js')).recordPause(), () => 'Paused. Nothing is recorded until: bwalletx record resume')));
+rec
+  .command('resume')
+  .description('record again after `pause`')
+  .action(run(async () => print((await import('./record/actions.js')).recordResume(), () => 'Recording again.')));
+rec
+  .command('status')
+  .description('is recording on, whose key, how many records')
+  .action(
+    run(async () => {
+      const s = (await import('./record/actions.js')).recordStatus();
+      print(s, () =>
+        [
+          `Recording: ${!s.setUp || !(s.hookInstalled || s.plugin) ? 'off' : s.paused ? 'paused' : 'on'}${s.plugin && !s.hookInstalled ? ' (through the bRecordX plugin)' : ''}`,
+          `Sealed to: ${short(s.owner)}`,
+          `Records:   ${s.records}${s.lastRecordAt ? ` (last ${new Date(s.lastRecordAt).toLocaleString()})` : ''}`,
+          s.notRecorded ? `Not recorded: ${s.notRecorded} turns that held a wallet secret` : '',
+          s.lastError ? `Last error: ${s.lastError}` : '',
+          `Folder:    ${s.folder}`,
+          `Open them: ${s.openAt}`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      );
+    }),
+  );
+rec
+  .command('list')
+  .description('your newest records (sealed: open them on brecordx.com)')
+  .option('-n <count>', 'how many', '20')
+  .action(
+    run(async (o: { n: string }) => {
+      const l = (await import('./record/actions.js')).recordList(Number(o.n) || 20);
+      print(l, () => (l.length ? l.map((e) => `${new Date(e.at).toLocaleString()}  ${e.tool}  ${(e.bytes / 1024).toFixed(1)} KB  ${e.path}`).join('\n') : 'No records yet.'));
+    }),
+  );
+rec
+  .command('hook')
+  .description('(Claude Code runs this after each turn; you do not need to)')
+  .action(async () => {
+    const { hookMain } = await import('./record/hook.js');
+    await hookMain();
+  });
+
 // Bare `bwalletx`: the banner, then help.
 if (process.argv.length <= 2) {
   await banner();
