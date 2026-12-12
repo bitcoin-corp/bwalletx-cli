@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+- **`bwalletx compute`: sell your computer's spare time on bComputeX.** `bwalletx compute start` pairs this machine
+  with your bWalletX account on [bcomputex.com](https://bcomputex.com) (enter the code it prints), then answers chat
+  prompts through your own Ollama, only for models on the bComputeX list that you pulled yourself. Each job is paid
+  before it runs, straight to your $handle; the worker holds a machine token, never a wallet key, and opens no ports.
+  Jobs are prompts, never code. `compute status | stop | forget`. The machine that runs a job can read it, so the
+  site tells buyers not to send anything private.
+
 ## 0.8.0
 
 - **bRecordX records Cursor and the OpenAI Codex CLI too.** `bwalletx record on --to <key> --for claude,cursor,codex`
