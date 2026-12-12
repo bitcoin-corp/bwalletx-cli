@@ -1010,6 +1010,76 @@ rec
     await hookMain();
   });
 
+// bComputeX (bcomputex.com): sell this machine's spare GPU/CPU for BSV. Jobs are chat prompts for allowlisted
+// Ollama models the provider pulled; the worker holds a machine token, never a wallet key.
+const compute = program
+  .command('compute')
+  .description('bComputeX: sell spare GPU/CPU for BSV by running chat jobs through your own Ollama');
+compute
+  .command('start')
+  .description('pair this machine (first time) and take jobs until stopped')
+  .option('--api <url>', 'bComputeX API', 'https://api.bcomputex.com')
+  .option('--name <name>', 'name shown on bcomputex.com (default: this computer’s name)')
+  .option('--ollama <url>', 'your Ollama', 'http://127.0.0.1:11434')
+  .option('--concurrency <n>', 'jobs at a time', '1')
+  .action(
+    run(async (o: { api: string; name?: string; ollama: string; concurrency: string }, cmd: Command) => {
+      const { computeStart } = await import('./compute/actions.js');
+      // Only pass --api when given, so a machine paired with another API keeps using it.
+      const api = cmd.getOptionValueSource('api') === 'cli' ? o.api : undefined;
+      const r = await computeStart({ api, name: o.name, ollama: o.ollama, concurrency: o.concurrency });
+      if (asJson) print(r);
+      if (r.exit.reason === 'removed') process.exitCode = 1;
+    }),
+  );
+compute
+  .command('status')
+  .description('the paired machine, its API, and the Ollama models found')
+  .option('--ollama <url>', 'your Ollama', 'http://127.0.0.1:11434')
+  .action(
+    run(async (o: { ollama: string }) => {
+      const s = await (await import('./compute/actions.js')).computeStatus({ ollama: o.ollama });
+      print(s, () =>
+        [
+          s.paired ? `Machine:  ${s.machineId}${s.name ? ` (${s.name})` : ''}, paired ${s.pairedAt ? new Date(s.pairedAt).toLocaleString() : ''}` : 'Machine:  not paired (bwalletx compute start pairs it)',
+          s.api ? `API:      ${s.api}` : '',
+          `Worker:   ${s.running ? `running (pid ${s.running.pid}, since ${new Date(s.running.startedAt).toLocaleString()})` : 'not running'}`,
+          s.ollama.reachable
+            ? `Ollama:   ${s.ollama.url}: ${s.ollama.models.length ? s.ollama.models.map((m) => m.name).join(', ') : 'no model bComputeX runs'}${s.ollama.notAllowed.length ? ` (not on the list: ${s.ollama.notAllowed.join(', ')})` : ''}`
+            : `Ollama:   not answering at ${s.ollama.url}`,
+          `We run:   ${s.allowlist.join(', ')}`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      );
+    }),
+  );
+compute
+  .command('stop')
+  .description('stop the running worker (it finishes the job in hand first)')
+  .action(
+    run(async () => {
+      const r = (await import('./compute/actions.js')).computeStop();
+      print(r, () => (r.stopped ? `Asked the worker (pid ${r.pid}) to stop. It finishes the job in hand first.` : 'No worker is running.'));
+    }),
+  );
+compute
+  .command('forget')
+  .description('delete this machine’s token (remove the machine on bcomputex.com too)')
+  .action(
+    run(async () => {
+      const r = (await import('./compute/actions.js')).computeForget();
+      print(r, () =>
+        [
+          r.forgotten ? 'Deleted the machine token. Remove the machine on bcomputex.com as well; `compute start` pairs it again.' : 'No machine token was saved.',
+          r.running ? 'A worker is still running with the old token: bwalletx compute stop' : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      );
+    }),
+  );
+
 // Bare `bwalletx`: the banner, then help.
 if (process.argv.length <= 2) {
   await banner();

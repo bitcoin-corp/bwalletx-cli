@@ -397,6 +397,36 @@ bwalletx record on --plugin --to <your identity key>
 From MCP an agent can check (`record_status`, `record_list`) and pause or resume recording, but never turn it on or
 change whose key records are sealed to.
 
+## bComputeX: sell spare GPU and CPU for BSV
+
+Your computer answers chat prompts for people and apps on [bcomputex.com](https://bcomputex.com), through Ollama that
+you install yourself. Each job is paid before it runs, straight to your bWalletX paymail.
+
+```bash
+ollama pull llama3.2:3b          # first: install Ollama (ollama.com) and pull a model we run
+bwalletx compute start           # pairs this machine the first time, then takes jobs until Ctrl-C
+bwalletx compute status          # paired machine, API, models found, is the worker running
+bwalletx compute stop            # stop the running worker (it finishes the job in hand first)
+bwalletx compute forget          # delete this machine's token (remove the machine on bcomputex.com too)
+```
+
+The first `start` prints a code: open bcomputex.com/pair, sign in with bWalletX, enter the code and set your prices.
+Options: `--name <name>` (shown on the site; default: this computer's name), `--concurrency <n>` (jobs at a time,
+default 1), `--ollama <url>` (default `http://127.0.0.1:11434`), `--api <url>` (default `https://api.bcomputex.com`).
+
+Models we run: `llama3.2:3b`, `llama3.1:8b`, `qwen2.5:0.5b`, `qwen2.5:7b`, `mistral:7b`, `gemma2:9b`. The small ones
+run fine on a machine with no GPU.
+
+What the worker does and does not do:
+
+- It connects out to the API only (no open ports), and calls your Ollama's chat endpoint with the job's prompt, one of
+  the models above that you already have, at most 4,096 output tokens and 120 seconds. Jobs that ask for anything else
+  (another model, other message fields, over 200 kB) are refused without reaching Ollama.
+- It never runs a shell, reads or writes your files, or downloads a model. You choose the models (`ollama pull`).
+- It holds no wallet key. Its machine token is in `~/.bwalletx/compute.json` (mode 600). If you remove the machine on
+  bcomputex.com, the worker deletes that file and stops.
+- The machine that runs a job can read the prompt. The worker prints job ids and token counts only, never prompts.
+
 ## MCP
 
 Tools (reads are free; anything that spends passes the gate above, paper mode never signs, live key-file
