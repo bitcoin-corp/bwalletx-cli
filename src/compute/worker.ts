@@ -62,10 +62,14 @@ export async function pairMachine(o: PairOptions): Promise<ComputeConfig> {
   log(Number.isFinite(expiresAt) ? `The code works until ${new Date(expiresAt).toLocaleTimeString()}. Waiting…` : 'Waiting…');
   const expired = () => new Error('The pairing code expired before it was entered. Run `bwalletx compute start` again for a new code.');
   let failures = 0;
+  let toldBusy = false;
   for (;;) {
     await sleep(o.pollMs ?? 3000, o.signal);
     if (o.signal?.aborted) throw new Error('Pairing stopped.');
-    if (Number.isFinite(expiresAt) && Date.now() > expiresAt + 5000) throw expired();
+    // Past the code's expiry, stop only if our last check got a clear "waiting". If the API was refusing our checks
+    // (busy, offline), the code may have been entered meanwhile and our token is still waiting on the server, so keep
+    // asking until it answers, for up to an hour.
+    if (Number.isFinite(expiresAt) && Date.now() > expiresAt + 5000 && (!failures || Date.now() > expiresAt + 3600_000)) throw expired();
     let r: { status: number; data: { status?: unknown; machineId?: unknown; token?: unknown } | null };
     try {
       r = await call(o.api, `/v1/machines/pair/${encodeURIComponent(pairId)}`, { signal: o.signal });
@@ -73,7 +77,8 @@ export async function pairMachine(o: PairOptions): Promise<ComputeConfig> {
     } catch (e) {
       if (e instanceof ApiError && (e.status === 404 || e.status === 410)) throw expired();
       if (o.signal?.aborted) throw new Error('Pairing stopped.');
-      await sleep(backoffMs(++failures), o.signal);
+      if (!toldBusy) { toldBusy = true; log(`The bComputeX API isn't answering right now${e instanceof ApiError ? ` (${e.status})` : ''}. Still waiting; if you already entered the code, this computer picks it up as soon as the API answers.`); }
+      await sleep(backoffMs(++failures, Math.min(o.pollMs ?? 1000, 1000)), o.signal);
       continue;
     }
     const s = r.data?.status;
