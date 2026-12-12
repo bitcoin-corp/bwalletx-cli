@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 - **bRecordX records Cursor and the OpenAI Codex CLI too.** `bwalletx record on --to <key> --for claude,cursor,codex`
   (or `--all` for every one found on this machine; no `--for` still means Claude Code). Cursor through
@@ -8,6 +8,13 @@
   (`UserPromptSubmit` + `Stop`; trust them once in Codex's `/hooks`). Same scrubbing, sealing, folder and pause.
   `record off` removes ours from every tool (`--for` picks some) and puts each file back as it was; `record status`
   lists the tools recording.
+
+## 0.7.0
+
+- **bRecordX: record every Claude Code turn, sealed to your bWalletX key.** `bwalletx record on --to <identity key>`
+  adds a Claude Code Stop hook; each turn (what you asked, what it answered) is scrubbed of secrets and sealed to your
+  identity key with a one-time key, so the recorder never holds your private key. Records stay in
+  `~/.bwalletx/records`; open them on brecordx.com. `record pause | resume | status | off`.
 - **Security (H-1): `serve` signs a "Sign in with bWalletX" message only for the site asking.** With several sites
   allowed, one could get a sign-in signature over another's challenge. The text must have an `Origin:` line that is
   exactly the requesting origin and name no other; hashes and unreadable text are refused.
