@@ -69,7 +69,7 @@ const json = (res: ServerResponse, status: number, v?: unknown) => {
 // ---- mock bComputeX API
 
 type Call = { method: string; path: string; auth: string | undefined; body: unknown };
-function mockApi(opts: { claimAfter?: number; expire?: boolean } = {}) {
+function mockApi(opts: { claimAfter?: number; expire?: boolean; busy?: number; expiresInMs?: number } = {}) {
   const calls: Call[] = [];
   const jobs: unknown[] = [];
   const state = { unauthorized: false, pairPolls: 0 };
@@ -77,9 +77,10 @@ function mockApi(opts: { claimAfter?: number; expire?: boolean } = {}) {
     const body = await readBody(req);
     const path = req.url ?? '';
     calls.push({ method: req.method ?? '', path, auth: req.headers.authorization, body });
-    if (req.method === 'POST' && path === '/v1/machines/pair') return json(res, 200, { pairId: 'pair_1', code: 'K7QF-3M2X', expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    if (req.method === 'POST' && path === '/v1/machines/pair') return json(res, 200, { pairId: 'pair_1', code: 'K7QF-3M2X', expiresAt: new Date(Date.now() + (opts.expiresInMs ?? 60_000)).toISOString() });
     if (req.method === 'GET' && path === '/v1/machines/pair/pair_1') {
       state.pairPolls++;
+      if (state.pairPolls <= (opts.busy ?? 0)) return json(res, 429, { error: 'Too many requests. Wait a minute and try again.' });
       if (opts.expire) return json(res, 200, { status: 'expired' });
       if (state.pairPolls >= (opts.claimAfter ?? 2)) return json(res, 200, { status: 'claimed', machineId: 'm_1', token: TOKEN });
       return json(res, 200, { status: 'waiting' });
@@ -165,6 +166,14 @@ describe('pairing', () => {
     expect(pair.hardware).toMatchObject({ cpu: { cores: expect.any(Number) }, memoryBytes: expect.any(Number) });
     expect(statSync(computeConfigPath()).mode & 0o777).toBe(0o600);
     expect(readComputeConfig()).toMatchObject({ api: await api.url, machineId: 'm_1', token: TOKEN });
+  });
+
+  it('still collects the token when the code was entered while the API was refusing checks, even past expiry', async () => {
+    const api = mockApi({ busy: 6, claimAfter: 7, expiresInMs: -4900 }); // the 5 s grace ends ~100 ms in, mid-refusals
+    const lines: string[] = [];
+    const c = await pairMachine({ api: await api.url, name: 'rig', hardware: await detectHardware(async () => null), models: MODELS, log: (l) => lines.push(l), pollMs: 10 });
+    expect(c).toMatchObject({ machineId: 'm_1', token: TOKEN });
+    expect(lines.filter((l) => l.includes("isn't answering")).length).toBe(1);
   });
 
   it('says so when the code expires', async () => {
