@@ -5,6 +5,8 @@
  *   index.jsonl                  one line per record: file, time, size, tool. No text, no project, no prompt.
  *   refused.jsonl                turns not recorded and why (the kind of secret only, never the text)
  *   cursors/<session>.json       how far into each Claude Code transcript has been read
+ *   pending/<hash>.json          a Cursor or Codex prompt (scrubbed) waiting for its answer; deleted once sealed
+ *   hook-files/<hash>.json       which backup holds a tool's hook file as it was before ours (so `record off` can put it back)
  */
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -129,9 +131,45 @@ export function clearCursors() {
 export function logError(e: unknown, now = new Date()) {
   try {
     ensure(recordsDir());
-    const msg = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+    const msg = (e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ').slice(0, 300);
     appendFileSync(p('errors.log'), `${now.toISOString()} ${msg}\n`, { mode: 0o600 });
   } catch {
     // nowhere left to report it
+  }
+}
+
+/**
+ * Cursor and Codex hand the recorder a turn in two halves: the prompt when you send it, the answer when the agent
+ * is done. The prompt waits here, already scrubbed (a turn holding a wallet secret keeps only the reason, never the
+ * text), in pending/<hash>.json (mode 600), until its answer arrives; then it is sealed with the answer and deleted.
+ * Prompts left waiting longer than PENDING_MAX_MS (the answer never came) are deleted.
+ */
+/** paused: sent while recording was paused, so its answer is not recorded either. */
+export type Pending = { at: string; text: string; redacted: Record<string, number>; refused?: string; paused?: boolean };
+export const PENDING_MAX_MS = 24 * 60 * 60 * 1000;
+
+const pendingFile = (key: string) => p('pending', sessionName(key) + '.json');
+
+export function savePending(key: string, x: Pending, now = Date.now()) {
+  ensure(p('pending'));
+  for (const f of readdirSync(p('pending')))
+    try {
+      if (now - statSync(p('pending', f)).mtimeMs > PENDING_MAX_MS) rmSync(p('pending', f), { force: true });
+    } catch {
+      // gone already
+    }
+  writeFileSync(pendingFile(key), JSON.stringify(x), { mode: 0o600 });
+}
+
+/** Take (read and delete) the prompt waiting under `key`, if any. */
+export function takePending(key: string): Pending | null {
+  const f = pendingFile(key);
+  try {
+    const x = JSON.parse(readFileSync(f, 'utf8')) as Pending;
+    return typeof x?.text === 'string' ? x : null;
+  } catch {
+    return null;
+  } finally {
+    rmSync(f, { force: true });
   }
 }

@@ -337,34 +337,54 @@ at $1 / $5 / $15 by length. Resumable (`~/.bwalletx/opns-batch-<account>.json`),
 Ctrl-C stops cleanly. Proof of work runs on worker threads. The covenant code is shared with bWalletX
 (`src/opns/opns*.ts`, copied with attribution). Owner runbook: [docs/OPNS-HEADLESS.md](docs/OPNS-HEADLESS.md).
 
-## bRecordX: record Claude Code to your key
+## bRecordX: record Claude Code, Cursor and Codex to your key
 
-Every Claude Code turn, what you typed and the text Claude wrote back, sealed so only your bWalletX can open it
-([brecordx.com](https://brecordx.com)).
+Every turn in Claude Code, Cursor or the OpenAI Codex CLI, what you typed and the text the agent wrote back, sealed so
+only your bWalletX can open it ([brecordx.com](https://brecordx.com)).
 
 ```bash
 npm i -g bwalletx
-bwalletx record on --to <your identity key>   # brecordx.com shows your key, with this line ready to copy
-bwalletx record status                        # on? whose key? how many records?
+bwalletx record on --to <your identity key>   # Claude Code (brecordx.com shows your key, with this line ready to copy)
+bwalletx record on --to <key> --for cursor,codex   # or any of: claude, cursor, codex
+bwalletx record on --to <key> --all           # every one of them found on this machine
+bwalletx record status                        # on? for which tools? whose key? how many records?
 bwalletx record list                          # newest records (sealed)
 bwalletx record pause | resume                # stop for a while; turns said while paused are never recorded
-bwalletx record off                           # remove the hook; records stay
+bwalletx record off                           # remove our hooks from every tool; records stay
+bwalletx record off --for cursor              # or from one tool only
 ```
 
-`record on` adds one Stop hook to `~/.claude/settings.json` (`CLAUDE_CONFIG_DIR` moves it), keeping everything else
-and saving a backup next to it. It takes effect in new sessions. After each turn the hook:
+Where the hooks go (each file keeps everything else in it, with its own formatting; a backup is saved next to it, and
+`record off` puts the file back as it was):
 
-1. reads only what is new in the session transcript: your prompts and Claude's text. Tool calls and their output,
-   thinking, subagents, hook messages and compaction summaries are left out;
+| Tool | File | Hooks | Notes |
+|---|---|---|---|
+| Claude Code | `~/.claude/settings.json` (`CLAUDE_CONFIG_DIR` moves it) | `Stop` | new sessions pick it up (or `/hooks` in an open one) |
+| Cursor | `~/.cursor/hooks.json` | `beforeSubmitPrompt`, `afterAgentResponse` | Cursor reloads the file by itself |
+| Codex CLI | `~/.codex/hooks.json` (`CODEX_HOME` moves it) | `UserPromptSubmit`, `Stop` | Codex runs a new hook only once you trust it: run `/hooks` in Codex |
+
+Codex's `notify` setting and `config.toml` are never touched, so a notifier you already have keeps working. If
+`config.toml` switches hooks off (`[features] hooks = false`), `record on` and `record status` say so.
+
+After each turn the hook:
+
+1. takes only what you typed and the agent's text. From Claude Code it reads what is new in the session transcript
+   (tool calls and their output, thinking, subagents, hook messages and compaction summaries are left out). Cursor
+   and Codex hand over the prompt when you send it and the final answer when the agent is done; the prompt waits,
+   already scrubbed, in `~/.bwalletx/records/pending/` (mode 600) until its answer comes, then is sealed with it and
+   deleted;
 2. takes out API keys, tokens and `secret = …` values, and **refuses the whole turn** if it holds a recovery phrase,
    a WIF private key or an xprv (logged as "not recorded", never the text);
 3. seals the turn to your identity key and saves it as `~/.bwalletx/records/<day>/<time>-<id>.brx.json` (mode 600).
+   Inside the seal: the tool (`Claude Code`, `Cursor` or `Codex`), model, project folder name, session, what you
+   asked, what it answered, the time, and what was redacted (kinds and counts only).
 
 The CLI never has your private key. Each record is sealed with BRC-2 encryption from a fresh one-time key to your
 identity key (protocol `[2, "brecordx"]`, a fresh keyID); the one-time key is thrown away, so only your wallet can open
 it: `decrypt({ protocolID: [2, "brecordx"], keyID, counterparty: sender })`. Open records on brecordx.com by dropping
-the files on the page with that wallet connected. The hook prints nothing, always exits 0 and gives up after 10 s:
-recording never slows or stops a session. Problems go to `~/.bwalletx/records/errors.log` and show in `record status`.
+the files on the page with that wallet connected. The hook prints nothing but the small reply each tool expects
+(Cursor: `{"continue":true}` or `{}`; Codex `Stop`: `{}`), always exits 0 and gives up after 10 s: recording never
+slows, blocks or stops a session. Problems go to `~/.bwalletx/records/errors.log` and show in `record status`.
 
 Or as a Claude Code plugin (it runs the same hook):
 

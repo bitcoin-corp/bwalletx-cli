@@ -286,11 +286,11 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
     { description: 'Whether something is listening on the `bwalletx serve` BRC-100 port (default 3321) (read-only). Starting/stopping serve is a human step.', inputSchema: { port: z.number().int().positive().max(65535).optional() } },
     wrap(({ port }: { port?: number }) => b1.serveStatus(port ?? 3321)),
   );
-  // bRecordX: report on and pause the Claude Code recorder. Turning it on, or changing whose key records are sealed
+  // bRecordX: report on and pause the recorder (Claude Code, Cursor, Codex). Turning it on, or changing whose key records are sealed
   // to, is a human step (`bwalletx record on`): an agent must never be able to send your records to another key.
   server.registerTool(
     'record_status',
-    { description: 'bRecordX: is Claude Code recording on (every turn sealed so only your bWalletX can open it), whose key, how many records, the folder (read-only).' },
+    { description: 'bRecordX: is recording on and for which tools (Claude Code, Cursor, Codex; every turn sealed so only your bWalletX can open it), whose key, how many records, the folder (read-only).' },
     wrap(() => rec.recordStatus()),
   );
   server.registerTool(
@@ -300,7 +300,7 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
   );
   server.registerTool(
     'record_pause',
-    { description: 'bRecordX: stop recording Claude Code turns until record_resume (or `bwalletx record resume`). Use when the person asks not to record.' },
+    { description: 'bRecordX: stop recording turns (every tool) until record_resume (or `bwalletx record resume`). Use when the person asks not to record.' },
     wrap(() => rec.recordPause()),
   );
   server.registerTool(
