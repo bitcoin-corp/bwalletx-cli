@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **bComputeX Sealed mode (in testing).** `bwalletx compute start --sealed` refuses to run unless inside a TDX or
+  SEV-SNP confidential VM with GPU evidence; it makes an enclave key in memory, attests it, opens jobs sealed to it
+  and seals each answer to the buyer's per-job key (BRC-78). No plain text goes to the API: keep-alives only while a
+  job runs. `--sealed-dev` (tests only, loudly labelled, not private) uses a fake attestation a `SEALED_DEV=1` API
+  accepts. Open workers refuse sealed jobs and Sealed workers refuse plain ones.
+
 ## 0.9.0
 
 - **`bwalletx compute`: sell your computer's spare time on bComputeX.** `bwalletx compute start` pairs this machine

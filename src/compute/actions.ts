@@ -1,7 +1,9 @@
 /** `bwalletx compute start | status | stop | forget`: sell this machine's spare GPU/CPU on bComputeX for BSV. */
 import { hostname } from 'node:os';
 import { ALLOWED_MODELS, DEFAULT_API, DEFAULT_OLLAMA } from './allowlist.js';
-import { checkApiUrl } from './api.js';
+import { ApiError, MachineRemoved, call, checkApiUrl } from './api.js';
+import { DEV_BANNER, checkLocalOllama, makeAttestation, type Exec as AttestExec } from './sealed.js';
+import { PrivateKey } from '@bsv/sdk';
 import { describeHardware, detectHardware, type Exec, type Hardware } from './hardware.js';
 import { HOW_TO, OllamaUnavailable, listModels, type LocalModel } from './ollama.js';
 import {
@@ -29,9 +31,17 @@ export type StartOptions = {
   worker?: Partial<Omit<WorkerOptions, 'config' | 'ollama' | 'models' | 'concurrency' | 'log'>>;
   signals?: boolean;
   onWorker?: (w: { stop: (graceMs?: number) => void }) => void;
+  /** Sealed mode: refuse to start unless inside a TDX / SEV-SNP confidential VM with GPU evidence */
+  sealed?: boolean;
+  /** Sealed mode with a FAKE attestation, for tests only: not private, and only a SEALED_DEV=1 API accepts it */
+  sealedDev?: boolean;
+  /** tests: configfs-tsm root, GPU evidence command and runner (else BWALLETX_GPU_EVIDENCE_CMD) */
+  tsmRoot?: string;
+  gpuEvidenceCmd?: string;
+  attestExec?: AttestExec;
 };
 
-export type StartResult = { machineId: string; api: string; models: string[]; exit: WorkerExit };
+export type StartResult = { machineId: string; api: string; models: string[]; mode: 'open' | 'sealed'; exit: WorkerExit };
 
 /** Ollama's allowlisted models, or an error that says how to set Ollama up. */
 export async function ollamaModels(ollama: string): Promise<LocalModel[]> {
@@ -67,6 +77,28 @@ export async function computeStart(o: StartOptions = {}): Promise<StartResult> {
     throw new Error(`This machine is paired with ${saved.api}. To pair it with ${api} instead, first run: bwalletx compute forget`);
   const ollama = o.ollama ?? DEFAULT_OLLAMA;
   new URL(ollama); // a bad --ollama fails here, plainly
+  if (o.sealed && o.sealedDev) throw new Error('Use --sealed or --sealed-dev, not both.');
+  const mode = o.sealed || o.sealedDev ? 'sealed' : 'open';
+  if (o.sealedDev) log(DEV_BANNER);
+  if (mode === 'sealed') checkLocalOllama(ollama);
+  if (saved && (saved.mode ?? 'open') !== mode)
+    throw new Error(
+      saved.mode === 'sealed'
+        ? 'This machine is paired as a Sealed machine. Start it with --sealed, or run `bwalletx compute forget`, remove it on bcomputex.com and pair again for Open mode.'
+        : 'This machine is paired in Open mode. To sell Sealed jobs, run `bwalletx compute forget`, remove it on bcomputex.com, then pair again with --sealed.',
+    );
+  // Sealed: the enclave key lives in memory for this run only. Attest before pairing, so --sealed on an ordinary
+  // machine stops here, before anything is sent anywhere.
+  const enclaveKey = mode === 'sealed' ? PrivateKey.fromRandom() : null;
+  const attestation = enclaveKey
+    ? await makeAttestation({
+        dev: !!o.sealedDev,
+        enclaveKey,
+        tsmRoot: o.tsmRoot,
+        gpuEvidenceCmd: o.gpuEvidenceCmd ?? process.env.BWALLETX_GPU_EVIDENCE_CMD,
+        exec: o.attestExec,
+      })
+    : null;
 
   const hardware: Hardware = await detectHardware(o.exec);
   log(describeHardware(hardware));
@@ -85,14 +117,27 @@ export async function computeStart(o: StartOptions = {}): Promise<StartResult> {
   try {
     const config: ComputeConfig =
       saved ??
-      (await pairMachine({ api, name: o.name || hostname(), hardware, models, log, pollMs: o.pairPollMs, signal: pairStop.signal }));
-    log(`Machine ${config.machineId} on ${api}: waiting for jobs (${concurrency} at a time). Stop: Ctrl-C or bwalletx compute stop`);
-    const w = startWorker({ config, ollama, models, concurrency, log, ...o.worker });
+      (await pairMachine({ api, name: o.name || hostname(), hardware, models, mode, log, pollMs: o.pairPollMs, signal: pairStop.signal }));
+    if (attestation) {
+      try {
+        const { data } = await call<{ kind?: string; dev?: boolean }>(api, '/v1/worker/attest', { token: config.token, body: { attestation }, timeoutMs: 60_000 });
+        log(`Attestation accepted (${data?.kind ?? attestation.kind}${data?.dev ? ', DEV: NOT PRIVATE' : ''}). Enclave key ${attestation.enclavePubKey.slice(0, 16)}…`);
+      } catch (e) {
+        if (e instanceof MachineRemoved) {
+          forgetComputeConfig(config.token);
+          throw new Error('This machine was removed on bcomputex.com. Run `bwalletx compute start` again to pair it.');
+        }
+        if (e instanceof ApiError) throw new Error(`bComputeX refused this machine's attestation, so it will not get Sealed jobs. ${e.message}`);
+        throw e;
+      }
+    }
+    log(`Machine ${config.machineId} on ${api}${mode === 'sealed' ? (o.sealedDev ? ' (SEALED-DEV, NOT PRIVATE)' : ' (Sealed)') : ''}: waiting for jobs (${concurrency} at a time). Stop: Ctrl-C or bwalletx compute stop`);
+    const w = startWorker({ config, ollama, models, concurrency, log, ...o.worker, ...(enclaveKey ? { sealed: { key: enclaveKey } } : {}) });
     worker = w;
     o.onWorker?.(w);
     const exit = await w.finished;
     log(exit.reason === 'removed' ? 'Worker ended.' : `Stopped. Jobs this run: ${exit.done} done, ${exit.failed} failed, ${exit.refused} refused.`);
-    return { machineId: config.machineId, api, models: models.map((m) => m.name), exit };
+    return { machineId: config.machineId, api, models: models.map((m) => m.name), mode, exit };
   } finally {
     if (o.signals !== false) {
       process.off('SIGINT', onSignal);
