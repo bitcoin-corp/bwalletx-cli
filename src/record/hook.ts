@@ -109,7 +109,12 @@ export async function hookMain(budgetMs = 10_000) {
   const timer = setTimeout(() => process.exit(0), budgetMs);
   try {
     const raw = await readStdin();
-    const input = JSON.parse(raw || '{}') as HookInput;
+    let input: HookInput;
+    try {
+      input = JSON.parse(raw || '{}') as HookInput;
+    } catch {
+      throw new Error('Claude Code hook: the input was not JSON'); // not the parser's message: it quotes the input
+    }
     await recordFromHook(input);
   } catch (e) {
     logError(e); // never in the way of the session: `bwalletx record status` shows it

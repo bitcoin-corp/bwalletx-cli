@@ -914,24 +914,28 @@ opns
     }),
   );
 
-// bRecordX (brecordx.com): seal every Claude Code turn, what you asked and what it answered, to your key.
-const rec = program.command('record').description('bRecordX: seal every Claude Code turn (what you asked, what it answered) so only your bWalletX can open it');
+// bRecordX (brecordx.com): seal every Claude Code, Cursor or Codex turn, what you asked and what it answered, to your key.
+const rec = program
+  .command('record')
+  .description('bRecordX: seal every Claude Code, Cursor or Codex turn (what you asked, what it answered) so only your bWalletX can open it');
 const short = (k: string | null) => (k ? `${k.slice(0, 8)}…${k.slice(-6)}` : '—');
 rec
   .command('on')
-  .description('start recording Claude Code: adds a Stop hook to ~/.claude/settings.json (a backup is kept)')
+  .description('start recording: adds our hooks to Claude Code (~/.claude/settings.json), Cursor (~/.cursor/hooks.json) or Codex (~/.codex/hooks.json); backups are kept')
   .option('--to <identityKey>', 'your bWalletX identity key (brecordx.com shows it, with this command ready to copy)')
   .option('-a, --account <name>', "or: an imported account's identity key")
+  .option('--for <tools>', 'which tools, comma-separated: claude, cursor, codex (default: claude)')
+  .option('--all', 'every one of Claude Code, Cursor and Codex found on this machine')
   .option('--plugin', 'you installed the bRecordX Claude Code plugin: only set the key, leave settings.json alone')
   .action(
-    run(async (o: { to?: string; account?: string; plugin?: boolean }) => {
+    run(async (o: { to?: string; account?: string; plugin?: boolean; for?: string; all?: boolean }) => {
       const r = (await import('./record/actions.js')).recordOn(o);
       print(r, () =>
         [
-          `Recording Claude Code. Every turn is sealed to ${short(r.owner)} and saved in ${r.folder}`,
+          `Recording ${r.tools.map((t) => t.tool).join(', ')}. Every turn is sealed to ${short(r.owner)} and saved in ${r.folder}`,
           r.changedOwner ? 'Note: records from now on go to this new key; earlier ones stay sealed to the old one.' : '',
           `Open them on https://brecordx.com with that wallet. Pause: bwalletx record pause · Stop: bwalletx record off`,
-          'Takes effect in new Claude Code sessions (or after /hooks in an open one).',
+          ...r.notes,
         ]
           .filter(Boolean)
           .join('\n'),
@@ -940,11 +944,17 @@ rec
   );
 rec
   .command('off')
-  .description('stop recording: removes the hook (records already made stay)')
+  .description('stop recording: removes our hooks from every tool, leaving the rest of each file as it was (records already made stay)')
+  .option('--for <tools>', 'only these tools: claude, cursor, codex')
   .action(
-    run(async () => {
-      const r = (await import('./record/actions.js')).recordOff();
-      print(r, () => (r.removed ? `Recording is off. Your records stay in ${r.folder}` : 'Recording was not on.'));
+    run(async (o: { for?: string }) => {
+      const r = (await import('./record/actions.js')).recordOff(o);
+      print(r, () =>
+        [
+          r.removed ? `Recording is off for ${r.tools.filter((t) => t.removed).map((t) => t.tool).join(', ')}. Your records stay in ${r.folder}` : 'Recording was not on.',
+          ...r.tools.filter((t) => t.error).map((t) => `${t.tool}: ${t.error}`),
+        ].join('\n'),
+      );
     }),
   );
 rec
@@ -957,13 +967,14 @@ rec
   .action(run(async () => print((await import('./record/actions.js')).recordResume(), () => 'Recording again.')));
 rec
   .command('status')
-  .description('is recording on, whose key, how many records')
+  .description('is recording on, for which tools, whose key, how many records')
   .action(
     run(async () => {
       const s = (await import('./record/actions.js')).recordStatus();
       print(s, () =>
         [
-          `Recording: ${!s.setUp || !(s.hookInstalled || s.plugin) ? 'off' : s.paused ? 'paused' : 'on'}${s.plugin && !s.hookInstalled ? ' (through the bRecordX plugin)' : ''}`,
+          `Recording: ${!s.recording.length ? 'off' : s.paused ? 'paused' : 'on'}${s.recording.length ? ` (${s.recording.join(', ')})` : ''}${s.plugin && !s.hookInstalled && s.recording.includes('Claude Code') ? ' · Claude Code through the bRecordX plugin' : ''}`,
+          s.codexHooksOff ? 'Codex: hooks are switched off in its config.toml ([features] hooks = false), so Codex is not recorded.' : '',
           `Sealed to: ${short(s.owner)}`,
           `Records:   ${s.records}${s.lastRecordAt ? ` (last ${new Date(s.lastRecordAt).toLocaleString()})` : ''}`,
           s.notRecorded ? `Not recorded: ${s.notRecorded} turns that held a wallet secret` : '',
@@ -987,9 +998,14 @@ rec
     }),
   );
 rec
-  .command('hook')
-  .description('(Claude Code runs this after each turn; you do not need to)')
-  .action(async () => {
+  .command('hook [source]')
+  .description('(Claude Code, Cursor or Codex runs this after each turn; you do not need to. source: cursor or codex)')
+  .action(async (source?: string) => {
+    if (source === 'cursor' || source === 'codex') {
+      const { sourceHookMain } = await import('./record/sources.js');
+      await sourceHookMain(source);
+      return;
+    }
     const { hookMain } = await import('./record/hook.js');
     await hookMain();
   });

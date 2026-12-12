@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **bRecordX records Cursor and the OpenAI Codex CLI too.** `bwalletx record on --to <key> --for claude,cursor,codex`
+  (or `--all` for every one found on this machine; no `--for` still means Claude Code). Cursor through
+  `~/.cursor/hooks.json` (`beforeSubmitPrompt` + `afterAgentResponse`), Codex through `$CODEX_HOME/hooks.json`
+  (`UserPromptSubmit` + `Stop`; trust them once in Codex's `/hooks`). Same scrubbing, sealing, folder and pause.
+  `record off` removes ours from every tool (`--for` picks some) and puts each file back as it was; `record status`
+  lists the tools recording.
 - **Security (H-1): `serve` signs a "Sign in with bWalletX" message only for the site asking.** With several sites
   allowed, one could get a sign-in signature over another's challenge. The text must have an `Origin:` line that is
   exactly the requesting origin and name no other; hashes and unreadable text are refused.

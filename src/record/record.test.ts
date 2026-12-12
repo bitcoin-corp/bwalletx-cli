@@ -11,6 +11,24 @@ import { install, isInstalled, uninstall, hookCommand } from './claudeSettings.j
 import { recordOff, recordOn, recordStatus } from './actions.js';
 import { readRecordConfig, setPaused } from './store.js';
 
+// Never touch the real ~/.claude, ~/.cursor, ~/.codex or ~/.bwalletx: every test runs with all of them in a temp dir.
+const ENV_KEYS = ['HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'BWALLETX_HOME'] as const;
+let sandbox: string;
+const saved: Record<string, string | undefined> = {};
+beforeEach(() => {
+  sandbox = mkdtempSync(join(tmpdir(), 'brx-env-'));
+  for (const k of ENV_KEYS) saved[k] = process.env[k];
+  process.env.HOME = join(sandbox, 'home');
+  process.env.CLAUDE_CONFIG_DIR = join(sandbox, 'home', '.claude');
+  process.env.CODEX_HOME = join(sandbox, 'home', '.codex');
+  process.env.BWALLETX_HOME = join(sandbox, 'home', '.bwalletx');
+});
+afterEach(() => {
+  for (const k of ENV_KEYS) if (saved[k] === undefined) delete process.env[k];
+  else process.env[k] = saved[k];
+  rmSync(sandbox, { recursive: true, force: true });
+});
+
 const body = (asked: string, answered: string): RecordBody => ({ v: 1, tool: 'Claude Code', asked, answered, at: '2026-12-11T12:00:00.000Z' });
 
 describe('seal', () => {
