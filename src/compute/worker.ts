@@ -8,6 +8,8 @@ import { ApiError, MachineRemoved, call } from './api.js';
 import type { Hardware } from './hardware.js';
 import { validateJob, type Job } from './job.js';
 import { chat, listModels, type LocalModel } from './ollama.js';
+import { openSealedJob, sealAnswer } from './sealed.js';
+import type { PrivateKey } from '@bsv/sdk';
 import { forgetComputeConfig, writeComputeConfig, type ComputeConfig } from './store.js';
 
 type Log = (line: string) => void;
@@ -37,6 +39,8 @@ export type PairOptions = {
   name: string;
   hardware: Hardware;
   models: LocalModel[];
+  /** 'sealed': this machine sells only Sealed jobs, for life (docs/SEALED.md in bcomputex-api) */
+  mode?: 'open' | 'sealed';
   log?: Log;
   /** how often to ask whether the code was entered (3 s) */
   pollMs?: number;
@@ -50,7 +54,7 @@ export type PairOptions = {
 export async function pairMachine(o: PairOptions): Promise<ComputeConfig> {
   const log = o.log ?? console.log;
   const { data } = await call<{ pairId?: unknown; code?: unknown; expiresAt?: unknown }>(o.api, '/v1/machines/pair', {
-    body: { name: o.name, hardware: o.hardware, models: o.models },
+    body: { name: o.name, hardware: o.hardware, models: o.models, ...(o.mode === 'sealed' ? { mode: 'sealed' } : {}) },
     signal: o.signal,
   });
   const pairId = typeof data?.pairId === 'string' && PLAIN_ID.test(data.pairId) ? data.pairId : null;
@@ -82,7 +86,7 @@ export async function pairMachine(o: PairOptions): Promise<ComputeConfig> {
       const { machineId, token } = r.data ?? {};
       if (typeof machineId !== 'string' || !machineId || typeof token !== 'string' || token.length < 16)
         throw new Error('The bComputeX API said the code was entered but sent no machine token.');
-      const c: ComputeConfig = { v: 1, api: o.api, machineId, token, name: o.name, pairedAt: new Date().toISOString() };
+      const c: ComputeConfig = { v: 1, api: o.api, machineId, token, name: o.name, pairedAt: new Date().toISOString(), ...(o.mode === 'sealed' ? { mode: 'sealed' as const } : {}) };
       writeComputeConfig(c);
       log(`Paired: machine ${machineId}.`);
       return c;
@@ -110,6 +114,13 @@ export type WorkerOptions = {
   /** how often to re-read Ollama's model list, so a newly pulled model gets jobs (5 min) */
   refreshModelsMs?: number;
   backoff?: { minMs: number; maxMs: number };
+  /**
+   * Sealed mode: the enclave key (in memory only). Jobs arrive sealed to it and answers go back sealed to each
+   * buyer's per-job key; no plain text ever goes to the API. Plain jobs are refused.
+   */
+  sealed?: { key: PrivateKey };
+  /** Sealed mode sends no text while a job runs, only a keep-alive this often (10 s) */
+  keepAliveMs?: number;
 };
 
 export type WorkerExit = { reason: 'stopped' | 'removed'; done: number; failed: number; refused: number };
@@ -195,19 +206,20 @@ export function startWorker(o: WorkerOptions): Worker {
     }
   };
 
-  const runJob = async (job: Job, ac: AbortController) => {
+  const runJob = async (job: Job, ac: AbortController, seal?: { buyerPubKey: string; requestHash: string }) => {
     const base = `/v1/worker/jobs/${encodeURIComponent(job.id)}`;
     const t0 = Date.now();
     const timer = setTimeout(() => ac.abort(new JobStop(`took longer than ${Math.round(jobTimeoutMs / 1000)} s`)), jobTimeoutMs);
     let pending = '';
     let chain = Promise.resolve();
     const flush = () => {
-      if (!pending || ac.signal.aborted) return;
-      const text = pending;
-      pending = '';
+      if (seal ? ac.signal.aborted : !pending || ac.signal.aborted) return;
+      // Sealed: nothing readable leaves the enclave while the job runs, only a keep-alive.
+      const body = seal ? {} : { text: pending };
+      pending = seal ? pending : '';
       chain = chain.then(async () => {
         try {
-          await call(api, `${base}/delta`, { token, body: { text } });
+          await call(api, `${base}/delta`, { token, body });
         } catch (e) {
           if (e instanceof MachineRemoved) onRemoved();
           else if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 429)
@@ -216,7 +228,7 @@ export function startWorker(o: WorkerOptions): Worker {
         }
       });
     };
-    const iv = setInterval(flush, deltaMs);
+    const iv = setInterval(flush, seal ? (o.keepAliveMs ?? 10_000) : deltaMs);
     let result: Awaited<ReturnType<typeof chat>> | null = null;
     let reason = '';
     try {
@@ -237,15 +249,17 @@ export function startWorker(o: WorkerOptions): Worker {
     }
     if (removed) return;
     if (result) {
-      flush();
+      if (!seal) flush();
       await chain;
       const secs = result.evalDurationNs ? result.evalDurationNs / 1e9 : (Date.now() - t0) / 1000;
       const tokensPerSecond = secs > 0 ? Math.round((result.evalCount / secs) * 100) / 100 : 0;
-      const ok = await report(`${base}/done`, {
-        text: result.text,
-        usage: { inputTokens: result.promptEvalCount, outputTokens: result.evalCount },
-        tokensPerSecond,
-      });
+      const usage = { inputTokens: result.promptEvalCount, outputTokens: result.evalCount };
+      const ok = await report(
+        `${base}/done`,
+        seal && o.sealed
+          ? { sealed: { ciphertext: sealAnswer({ enclaveKey: o.sealed.key, buyerPubKey: seal.buyerPubKey, requestHash: seal.requestHash, text: result.text, usage }) }, usage, tokensPerSecond }
+          : { text: result.text, usage, tokensPerSecond },
+      );
       if (ok) {
         stats.done++;
         log(`job ${job.id}: done (${job.model}, ${result.evalCount} tokens, ${tokensPerSecond} tokens/s)`);
@@ -259,7 +273,19 @@ export function startWorker(o: WorkerOptions): Worker {
   };
 
   const take = (raw: unknown) => {
-    const checked = validateJob(raw, models.map((m) => m.name));
+    const names = models.map((m) => m.name);
+    const isSealedJob = !!raw && typeof raw === 'object' && 'sealed' in raw;
+    let seal: { buyerPubKey: string; requestHash: string } | undefined;
+    let checked: ReturnType<typeof validateJob>;
+    if (o.sealed) {
+      const opened = openSealedJob(raw, o.sealed.key, names);
+      checked = opened.ok ? { ok: true, job: opened.job } : opened;
+      if (opened.ok) seal = { buyerPubKey: opened.buyerPubKey, requestHash: opened.requestHash };
+    } else if (isSealedJob) {
+      const rid = (raw as { id?: unknown }).id;
+      const id = typeof rid === 'string' && PLAIN_ID.test(rid) ? rid : null;
+      checked = { ok: false, id, reason: 'a sealed job reached an Open worker' };
+    } else checked = validateJob(raw, names);
     if (!checked.ok) {
       stats.refused++;
       log(`refused a job${checked.id ? ` (${checked.id})` : ''}: ${checked.reason}`);
@@ -273,7 +299,7 @@ export function startWorker(o: WorkerOptions): Worker {
     const job = checked.job;
     if (active.has(job.id)) return;
     const ac = new AbortController();
-    const p = runJob(job, ac)
+    const p = runJob(job, ac, seal)
       .catch((e) => log(`job ${job.id}: ${e instanceof Error ? e.message : String(e)}`))
       .finally(() => active.delete(job.id));
     active.set(job.id, { abort: ac, p });
