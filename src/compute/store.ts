@@ -9,7 +9,8 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { home } from '../limits.js';
 
-export type ComputeConfig = { v: 1; api: string; machineId: string; token: string; name?: string; pairedAt: string };
+/** `mode` 'sealed': paired as a Sealed machine (it sells only Sealed jobs). Missing = Open. */
+export type ComputeConfig = { v: 1; api: string; machineId: string; token: string; name?: string; pairedAt: string; mode?: 'open' | 'sealed' };
 
 export const computeConfigPath = () => join(home(), 'compute.json');
 export const computePidPath = () => join(home(), 'compute.pid');

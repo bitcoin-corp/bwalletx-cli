@@ -427,6 +427,17 @@ What the worker does and does not do:
   bcomputex.com, the worker deletes that file and stops.
 - The machine that runs a job can read the prompt. The worker prints job ids and token counts only, never prompts.
 
+### Sealed mode (in testing)
+
+`bwalletx compute start --sealed` sells Sealed jobs: the prompt and answer are encrypted to a key made inside a
+confidential VM, so neither you (the owner) nor bComputeX can read them. It needs an Intel TDX or AMD SEV-SNP
+confidential VM (Linux 6.7+, configfs-tsm) with an NVIDIA H100/H200/Blackwell GPU in confidential-computing mode, and
+`BWALLETX_GPU_EVIDENCE_CMD` set to a command that prints the GPU's attestation evidence for a nonce. On any other
+machine it refuses to start. Ollama must be on localhost. A machine is paired as Open or Sealed and stays that way.
+
+`--sealed-dev` is **for tests only and is not private**: it makes a fake attestation that only a test API
+(`SEALED_DEV=1`) accepts. The protocol: `docs/SEALED.md` in bcomputex-api.
+
 ## MCP
 
 Tools (reads are free; anything that spends passes the gate above, paper mode never signs, live key-file

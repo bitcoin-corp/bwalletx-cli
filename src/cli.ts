@@ -1022,12 +1022,14 @@ compute
   .option('--name <name>', 'name shown on bcomputex.com (default: this computer’s name)')
   .option('--ollama <url>', 'your Ollama', 'http://127.0.0.1:11434')
   .option('--concurrency <n>', 'jobs at a time', '1')
+  .option('--sealed', 'Sealed mode: jobs nobody else can read. Only inside a TDX / SEV-SNP confidential VM with an NVIDIA GPU in CC mode')
+  .option('--sealed-dev', 'TESTS ONLY: Sealed mode with a fake attestation. NOT PRIVATE; only a test API accepts it')
   .action(
-    run(async (o: { api: string; name?: string; ollama: string; concurrency: string }, cmd: Command) => {
+    run(async (o: { api: string; name?: string; ollama: string; concurrency: string; sealed?: boolean; sealedDev?: boolean }, cmd: Command) => {
       const { computeStart } = await import('./compute/actions.js');
       // Only pass --api when given, so a machine paired with another API keeps using it.
       const api = cmd.getOptionValueSource('api') === 'cli' ? o.api : undefined;
-      const r = await computeStart({ api, name: o.name, ollama: o.ollama, concurrency: o.concurrency });
+      const r = await computeStart({ api, name: o.name, ollama: o.ollama, concurrency: o.concurrency, sealed: o.sealed, sealedDev: o.sealedDev });
       if (asJson) print(r);
       if (r.exit.reason === 'removed') process.exitCode = 1;
     }),
