@@ -13,6 +13,7 @@ import { brc100Account, withdrawFrom } from '../brc100Actions.js';
 import { bsvUsd } from '../market.js';
 import { allStopped, appendLog, home, readConfig } from '../store.js';
 import {
+  applyLostRace,
   buildQueue,
   HEARTBEAT_MS,
   mergeState,
@@ -28,10 +29,11 @@ import {
 import { benchmark, getThreads, setThreads } from './miner.js';
 import { estimateMintFee, fetchMineNode, type LoadedNode } from './opnsMint.js';
 import { repairNodeRow } from './nodeRow.js';
-import { mineName, type Progress } from './opnsRegister.js';
-import { appendLedger, ledgerNames, ownerCheck } from './opnsOwner.js';
+import { MAX_LOST_RACES, mineName, type LostRace, type Progress } from './opnsRegister.js';
+import { appendLedger, ledgerNames, ownerCheck, retractLedger } from './opnsOwner.js';
+import { describeRelease, releaseDeadMints, scanLostRaces, type ReleaseReport } from './lostRace.js';
 import { fileKV, OpnsTree } from './opnsTree.js';
-import { indexerFetch } from './services.js';
+import { indexerFetch, type Fetch } from './services.js';
 import { describeRepair } from './proofRepair.js';
 import { beefDepthHelp, describeSync, retryOnBeefDepth } from './proofSync.js';
 import type { AgentWallet } from '../brc100.js';
@@ -220,6 +222,8 @@ export type MintOptions = {
   listsOnly?: boolean;
   /** Called on every batch update (the PC miner's local status page). */
   onProgress?: (s: State, p?: Progress & { name: string }) => void;
+  /** Lost races for one name (another miner spent its tree node first) before it is given up. Default 3. */
+  maxLostRaces?: number;
 };
 
 export async function opnsMint(o: MintOptions): Promise<RunResult> {
@@ -282,12 +286,47 @@ export async function opnsMint(o: MintOptions): Promise<RunResult> {
     });
     if (r) log(describeRepair(r));
   }
+  const maxLostRaces = o.maxLostRaces ?? MAX_LOST_RACES;
+  // A mint of ours lost the race for its tree node: its names leave the ledger and the wallet lets go of its inputs.
+  const afterLostRace = async (e: LostRace) => {
+    if (!e.txids.length) return;
+    appendLog(name, { at: Date.now(), action: 'opns-lost-race', detail: `${e.txids.join(',')} lost ${e.parent} to ${e.by ?? '?'} (${e.names.join(', ')})`, usd: 0 });
+    try {
+      retractLedger(home(), e.names, `lost race, ${name}`);
+    } catch {
+      /* the ledger is a convenience */
+    }
+    if (!w.db) return;
+    const r = await releaseDeadMints(w.db, e.txids).catch((err: unknown) => {
+      log(`Couldn't release the dead mint's inputs (run \`bwalletx opns repair -a ${name}\` later): ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    });
+    if (r) log(describeRelease(r));
+  };
   try {
     const res = await runHeadless(
       {
         fetch: f,
-        mine: (n, lockTo, signal, onProgress) =>
-          mineName({ ctx, fetch: f, tree, lockTo, log, fixNodeRow: fixNodeRowFor(w.db) }, n, signal, onProgress),
+        mine: (n, lockTo, signal, onProgress, opts) =>
+          mineName(
+            {
+              ctx,
+              fetch: f,
+              tree,
+              lockTo,
+              log,
+              fixNodeRow: fixNodeRowFor(w.db),
+              maxLostRaces: opts?.maxLostRaces,
+              onLostRace: async (e) => {
+                await opts?.onLostRace?.(e);
+                await afterLostRace(e);
+              },
+            },
+            n,
+            signal,
+            onProgress,
+          ),
+        maxLostRaces,
         log,
         repairProofs: w.repairProofs,
         list: async (n, sats) => {
@@ -742,6 +781,70 @@ export async function opnsSend(o: { account?: string; names: string[]; to: strin
   } finally {
     await w.close();
   }
+}
+
+export type OpnsRepairResult = {
+  account: string;
+  dryRun: boolean;
+  /** Mints of ours that lost the race for their tree node (with the mints built on them). */
+  races: { txid: string; parent: string; by: string; txids: string[]; names: string[] }[];
+  /** Batch names put back in the queue / given up. */
+  requeued: string[];
+  gaveUp: string[];
+  /** The batch was paused waiting for confirmations: cleared. */
+  clearedWait?: string;
+  wallet?: ReleaseReport;
+  walletError?: string;
+};
+
+/**
+ * `bwalletx opns repair`: clear a batch stuck behind a mint that lost the race for its tree node (12 Dec 2026, "wa*").
+ * Finds every such mint in the tree cache (asks WhatsOnChain who spent each parent node), drops it and the mints
+ * built on it, puts their names back in the batch queue (or gives them up after maxLostRaces), clears the batch's
+ * "waiting for confirmations" pause, retracts the names from the ledger and has the wallet release the dead txs'
+ * inputs. Nothing is signed or broadcast. --dry-run only reports.
+ */
+export async function opnsRepair(o: { account?: string; dryRun?: boolean; maxLostRaces?: number; fetch?: Fetch } = {}): Promise<OpnsRepairResult> {
+  const name = accountName(o.account);
+  const tree = new OpnsTree(fileKV(treePath(name)), 'tree');
+  const f = o.fetch ?? indexerFetch(4);
+  const dryRun = !!o.dryRun;
+  const races = await scanLostRaces(f, tree, { dryRun });
+  const out: OpnsRepairResult = { account: name, dryRun, races, requeued: [], gaveUp: [] };
+  let state = loadState(name);
+  if (state) {
+    for (const r of races) {
+      const a = applyLostRace(state, r, { perCharSats: PER_CHAR_SATS, listFeeSats: LIST_FEE_SATS, maxLostRaces: o.maxLostRaces });
+      state = a.state;
+      out.requeued.push(...a.requeued.map((j) => a.state.items[j].name));
+      out.gaveUp.push(...a.gaveUp);
+    }
+    if (state.waiting) {
+      out.clearedWait = state.waiting.name;
+      state = { ...state, waiting: undefined };
+    }
+    if (!dryRun && (races.length || out.clearedWait)) saveState(state, true);
+  }
+  if (dryRun || !races.length) return out;
+  const names = races.flatMap((r) => r.names);
+  try {
+    retractLedger(home(), names, `lost race, ${name} (opns repair)`);
+  } catch {
+    /* the ledger is a convenience */
+  }
+  appendLog(name, { at: Date.now(), action: 'opns-repair', detail: `dropped ${races.reduce((n, r) => n + r.txids.length, 0)} lost-race mints (${names.join(', ')})`, usd: 0 });
+  try {
+    const { w } = await brc100Account(name);
+    try {
+      if (w.db) out.wallet = await releaseDeadMints(w.db, races.flatMap((r) => r.txids));
+      else out.walletError = 'this wallet has no local storage to release inputs from';
+    } finally {
+      await w.close();
+    }
+  } catch (e) {
+    out.walletError = e instanceof Error ? e.message : String(e);
+  }
+  return out;
 }
 
 /**

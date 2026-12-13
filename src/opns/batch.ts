@@ -13,7 +13,7 @@
  *
  * Pure logic here (testable with mocks); the wallet and network glue is in headless.ts.
  */
-import { MiningCancelled, NameTakenError, type Progress } from './opnsRegister.js';
+import { LostRaceError, MAX_LOST_RACES, MiningCancelled, NameTakenError, type LostRace, type Progress } from './opnsRegister.js';
 import type { OwnerVerdict } from './opnsOwner.js';
 import { EXPECTED_HASHES } from './opnsPow.js';
 import { badBeefHelp, describeRepair, isBadBeef, type RepairResult } from './proofRepair.js';
@@ -108,6 +108,8 @@ export type Item = {
   priceSats?: number;
   note?: string;
   doneAt?: number;
+  /** Races for this name's tree node lost to other miners; at the run's limit the name is given up (moved past). */
+  lostRaces?: number;
 };
 
 export type State = {
@@ -206,7 +208,7 @@ export type Summary = {
 /** Counts + ETA. ETA = remaining names × average characters per name so far × observed seconds per character. */
 export const summarise = (s: State, hashRate?: number): Summary => {
   const by = (f: (i: Item) => boolean) => s.items.filter(f).length;
-  const pending = by((i) => i.status === 'pending' || i.status === 'mining' || i.status === 'error');
+  const pending = by((i) => i.status === 'pending' || i.status === 'mining' || (i.status === 'error' && !gaveUp(i)));
   const minedItems = s.items.filter((i) => (i.chars ?? 0) > 0);
   const charsPerName = minedItems.length ? s.charsTotal / minedItems.length : null;
   const secsPerChar = s.charsTotal > 0 ? s.secsTotal / s.charsTotal : hashRate ? EXPECTED_HASHES / hashRate : null;
@@ -228,11 +230,19 @@ export const summarise = (s: State, hashRate?: number): Summary => {
 
 // ---- the run ------------------------------------------------------------------------------------------
 
+export type MineOpts = {
+  /** A race for a tree node was lost (re-queue the names whose mints died). */
+  onLostRace?: (e: LostRace) => void | Promise<void>;
+  /** Lost races left for this name before the miner gives it up (LostRaceError). */
+  maxLostRaces?: number;
+};
+
 export type MineFn = (
   name: string,
   lockTo: (newDomain: string) => string | undefined,
   signal: AbortSignal,
   onProgress: (p: Progress) => void,
+  opts?: MineOpts,
 ) => Promise<{ txid: string; newDomain: string }[]>;
 
 export type RunDeps = {
@@ -271,6 +281,58 @@ export type RunDeps = {
   log?: (msg: string) => void;
   /** Re-prove wallet proofs from orphaned blocks; called when the wallet refuses its own BEEF (proofRepair.ts). */
   repairProofs?: () => Promise<RepairResult>;
+  /** Lost races for one name before it is given up (default MAX_LOST_RACES). */
+  maxLostRaces?: number;
+};
+
+/** A name given up after losing `max` races: never retried in this job (start a new job to try it again). */
+export const gaveUp = (it: Item, max = MAX_LOST_RACES) => it.status === 'error' && (it.lostRaces ?? 0) >= max;
+
+/**
+ * Mints of ours died in a lost race (txids). Every item that counted one of them as minted goes back to pending (its
+ * spend, characters and any listing built on the dead inscription are taken back), or is given up once it has lost
+ * `maxLostRaces`. `skip` = the item being mined right now (its own count is kept by the run). Pure.
+ */
+export const applyLostRace = (
+  s: State,
+  e: Pick<LostRace, 'txids' | 'names' | 'by' | 'parent'>,
+  o: { perCharSats: number; listFeeSats: number; maxLostRaces?: number; skip?: number },
+): { state: State; requeued: number[]; gaveUp: string[] } => {
+  const max = o.maxLostRaces ?? MAX_LOST_RACES;
+  const dead = new Set(e.txids);
+  const names = new Set(e.names);
+  const requeued: number[] = [];
+  const given: string[] = [];
+  let spent = s.spentSats;
+  let chars = s.charsTotal;
+  const items = s.items.map((it, j) => {
+    if (j === o.skip) return it;
+    const lostTx = it.txids.filter((t) => dead.has(t));
+    const claimed = it.status === 'done' || it.status === 'mine';
+    if (!lostTx.length && !(claimed && names.has(it.name))) return it;
+    const lostRaces = (it.lostRaces ?? 0) + 1;
+    spent -= lostTx.length * o.perCharSats + (it.listTxid ? o.listFeeSats : 0);
+    chars -= lostTx.length;
+    const by = e.by ? ` to ${e.by.slice(0, 12)}…` : '';
+    const base = {
+      ...it,
+      txids: it.txids.filter((t) => !dead.has(t)),
+      chars: Math.max(0, (it.chars ?? 0) - lostTx.length),
+      listed: undefined,
+      listTxid: undefined,
+      priceUsd: undefined,
+      priceSats: undefined,
+      doneAt: undefined,
+      lostRaces,
+    };
+    if (lostRaces >= max) {
+      given.push(it.name);
+      return { ...base, status: 'error' as const, note: `Gave up after ${lostRaces} lost races: another miner keeps spending the name-tree node under it (last${by})` };
+    }
+    requeued.push(j);
+    return { ...base, status: 'pending' as const, note: `Lost the race for name-tree node ${e.parent.slice(0, 12)}…${by}; its mint can never confirm, re-queued` };
+  });
+  return { state: { ...s, items, spentSats: Math.max(0, spent), charsTotal: Math.max(0, chars) }, requeued, gaveUp: given };
 };
 
 /** How often a wait says what it is waiting for. */
@@ -435,6 +497,9 @@ export const runHeadless = async (deps: RunDeps, start: State, signal: AbortSign
    * pre-2024 holder, else "unverified owner". A name minted elsewhere isn't listed from here (not in this wallet).
    */
   const markTaken = async (i: number) => {
+    // We lost the race for this name and now it is taken: the other miner has it (our own ledger line for it came
+    // from the mint that died, so it can't be trusted here).
+    if (state.items[i].lostRaces) return set(i, { status: 'skipped', note: 'Taken by another miner (it won the race for the name-tree node)' });
     if (!deps.takenOwner) return set(i, { status: 'skipped', note: 'Taken by someone else' });
     const v = await deps.takenOwner(state.items[i].name).catch(() => 'unverified' as const);
     if (v === 'ours') return set(i, { status: 'mine', note: 'Already yours (in your names ledger / wallet)' });
@@ -448,7 +513,18 @@ export const runHeadless = async (deps: RunDeps, start: State, signal: AbortSign
   // REVISITS goes; the pass jumps back to the earliest one and walks forward again (done names are skipped).
   const failedAt = new Map<number, number>();
   const revisits = new Map<number, number>();
+  // Names whose mints died in a lost race (applyLostRace): the pass jumps back to the earliest one.
+  const requeue = new Set<number>();
+  const maxLost = deps.maxLostRaces ?? MAX_LOST_RACES;
   for (let i = 0; ; i++) {
+    if (requeue.size) {
+      const first = Math.min(...requeue);
+      requeue.clear();
+      if (first < i) {
+        i = first - 1;
+        continue;
+      }
+    }
     if (i >= state.items.length) {
       // End of the queue with names still set aside: wait until the earliest is due, then go back to it.
       if (!failedAt.size || signal.aborted) break;
@@ -481,6 +557,7 @@ export const runHeadless = async (deps: RunDeps, start: State, signal: AbortSign
       continue;
     }
     if (it.status === 'skipped') continue;
+    if (gaveUp(it, maxLost)) continue;
     if (signal.aborted) return end('cancelled');
     if (deps.stopped?.()) return end('killed', 'Kill switch is on (bwalletx resume to continue)');
     let attempt = 0;
@@ -514,7 +591,20 @@ export const runHeadless = async (deps: RunDeps, start: State, signal: AbortSign
         set(i, { status: 'mining', note: undefined });
         const t0 = now();
         const lockTo = (d: string) => (d === it.name && it.route !== 'sell' ? state.to : undefined);
-        const steps = await deps.mine(it.name, lockTo, signal, (p) => deps.onUpdate(state, { ...p, name: it.name }));
+        const onLostRace = (e: LostRace) => {
+          if (e.own) set(i, { lostRaces: (state.items[i].lostRaces ?? 0) + 1 });
+          if (!e.txids.length && !e.names.length) return;
+          const r = applyLostRace(state, e, { perCharSats: deps.perCharSats, listFeeSats: deps.listFeeSats, maxLostRaces: maxLost, skip: i });
+          commit({ items: r.state.items, spentSats: r.state.spentSats, charsTotal: r.state.charsTotal });
+          for (const j of r.requeued) {
+            requeue.add(j);
+            failedAt.delete(j);
+          }
+          if (r.requeued.length) deps.log?.(`Re-queued ${r.requeued.map((j) => `"${state.items[j].name}"`).join(', ')}: their mints lost the race for a name-tree node`);
+          for (const n of r.gaveUp) deps.log?.(`Gave up on "${n}" after ${maxLost} lost races; moving on`);
+        };
+        const left = Math.max(1, maxLost - (state.items[i].lostRaces ?? 0));
+        const steps = await deps.mine(it.name, lockTo, signal, (p) => deps.onUpdate(state, { ...p, name: it.name }), { onLostRace, maxLostRaces: left });
         const secs = (now() - t0) / 1000;
         set(
           i,
@@ -540,6 +630,13 @@ export const runHeadless = async (deps: RunDeps, start: State, signal: AbortSign
         }
         if (e instanceof NameTakenError) {
           await markTaken(i);
+          break;
+        }
+        if (e instanceof LostRaceError) {
+          // Never hold the batch on one contested name: give it up, say so, go on to the next.
+          set(i, { status: 'error', lostRaces: Math.max(maxLost, state.items[i].lostRaces ?? 0), note: e.message }, { waiting: undefined });
+          failedAt.delete(i);
+          deps.log?.(`${e.message}; moving on to the next name`);
           break;
         }
         let msg = e instanceof Error ? e.message : String(e);

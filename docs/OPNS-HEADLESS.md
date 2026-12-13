@@ -69,6 +69,18 @@ open ~/.bwalletx/opns-batch-opns.html # progress page (refreshes every 30 s) wit
   (`proof check: …` line) and replaces stale ones; the same error mid-run triggers one repair and a retry. If it
   still stops, the replacement proofs weren't available yet: rerun in about 30 minutes. Nothing is broadcast.
 
+- **Another miner spent a node we built on ("still catching up" for ever)**: two miners can mint on the same
+  name-tree node at once; only one wins (12 Dec 2026: our "wap" lost the "wa" node to someone's "waehj" and the run
+  waited for hours). The miner now spots this at once: it drops our dead mint (and anything built on it), re-queues
+  its names, and rebuilds on the live node. A name that is lost more than `--max-lost-races <n>` times (default 3)
+  is given up with a clear log line and the run moves on. Names the other miner took are marked skipped.
+  The wallet gets back the coins the dead mint held (it is marked failed; its outputs are never spent).
+- **Clear a stuck run from an older version**: `bwalletx opns repair -a opns` (`--dry-run` first to see what it
+  finds). It checks every cached mint against WhatsOnChain, drops the ones that lost their race, re-queues their
+  names, clears the wait and frees the wallet coins. It only drops a mint WhatsOnChain has never seen and whose
+  parent node is held by another tx; anything unclear is left alone. Names taken back are written to
+  `opns-ours.txt` as `!name` lines.
+
 ## 4. Sweep (whenever you want)
 
 ```sh

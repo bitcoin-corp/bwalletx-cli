@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **OpNS: a lost race no longer stalls the batch.** When another miner spends a name-tree node one of our mints was
+  built on (12 Dec 2026: "wap" lost the "wa" node to someone's "waehj"; the run sat on "still catching up"), the
+  miner drops the dead mint and what was built on it, re-queues those names, rebuilds on the live node, and gives a
+  name up after `--max-lost-races` lost races (default 3) instead of blocking the run. The wallet releases the
+  coins the dead mint held. New `bwalletx opns repair [-a <account>] [--dry-run]` clears runs already stuck.
+
 ## 0.9.0
 
 - **`bwalletx compute`: sell your computer's spare time on bComputeX.** `bwalletx compute start` pairs this machine

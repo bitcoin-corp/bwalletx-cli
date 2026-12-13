@@ -31,6 +31,23 @@ export const parseLedger = (text: string): string[] =>
     .map((l) => norm(l.replace(/#.*/, '')))
     .filter((l) => /^[a-z0-9-]+$/.test(l));
 
+/**
+ * The ledger read in order: a `name` line adds it, a `!name` line (retractLedger) takes it back out, so a name whose
+ * mint died in a lost race (13 Dec 2026) is not "ours" until a later line adds it again. Older versions of this CLI
+ * skip `!` lines, so a shared ledger stays readable everywhere.
+ */
+export const ledgerSet = (text: string): Set<string> => {
+  const out = new Set<string>();
+  for (const raw of text.split(/\r?\n/)) {
+    const l = norm(raw.replace(/#.*/, ''));
+    const m = /^(!?)([a-z0-9-]+)$/.exec(l);
+    if (!m) continue;
+    if (m[1]) out.delete(m[2]);
+    else out.add(m[2]);
+  }
+  return out;
+};
+
 const readJson = (p: string): unknown => {
   try {
     return JSON.parse(readFileSync(p, 'utf8'));
@@ -43,7 +60,7 @@ const readJson = (p: string): unknown => {
 export const ledgerNames = (dir: string): Set<string> => {
   const out = new Set<string>();
   try {
-    parseLedger(readFileSync(join(dir, OURS_FILE), 'utf8')).forEach((n) => out.add(n));
+    ledgerSet(readFileSync(join(dir, OURS_FILE), 'utf8')).forEach((n) => out.add(n));
   } catch {
     /* no ledger yet */
   }
@@ -71,6 +88,13 @@ export const appendLedger = (dir: string, names: string[], note = '') => {
   if (!names.length) return;
   const stamp = new Date().toISOString();
   appendFileSync(join(dir, OURS_FILE), names.map((n) => `${norm(n)}  # ${stamp}${note ? ` ${note}` : ''}\n`).join(''), { mode: 0o600 });
+};
+
+/** Take names back out of the ledger: their mint never confirmed (it lost the race for its tree node). */
+export const retractLedger = (dir: string, names: string[], note = '') => {
+  if (!names.length) return;
+  const stamp = new Date().toISOString();
+  appendFileSync(join(dir, OURS_FILE), names.map((n) => `!${norm(n)}  # ${stamp}${note ? ` ${note}` : ''}\n`).join(''), { mode: 0o600 });
 };
 
 /** Block height the name's origin was inscribed at; null when unknown. */

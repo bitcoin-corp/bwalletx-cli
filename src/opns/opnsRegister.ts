@@ -40,6 +40,45 @@ export class MiningCancelled extends Error {
   }
 }
 
+/** How many races for a name's tree node we lose before giving up on that name (owner can raise it). */
+export const MAX_LOST_RACES = 3;
+
+/** Another miner keeps spending the tree node under this name: give it up and move on (12 Dec 2026, "wa*"). */
+export class LostRaceError extends Error {
+  constructor(
+    readonly mintName: string,
+    readonly races: number,
+    readonly by?: string,
+  ) {
+    super(
+      `Gave up on "${mintName}" after ${races} lost race${races === 1 ? '' : 's'}: another miner keeps spending the name-tree node under it` +
+        (by ? ` (last: ${by.slice(0, 12)}…)` : ''),
+    );
+    this.name = 'LostRaceError';
+  }
+}
+
+/**
+ * One lost race (12 Dec 2026: our "wap" mint built on the "wa" node 753172b4…:0; someone else's "waehj" mint spent
+ * that node first, and the batch waited for ever for ours). Reported so the batch can re-queue the names whose mints
+ * died and the wallet can release their inputs.
+ */
+export type LostRace = {
+  /** The name being mined when the race was found. */
+  name: string;
+  /** Our mint whose parent node was spent by another tx (undefined: a mint that never got into our cache). */
+  txid?: string;
+  /** The tree node we lost. */
+  parent: string;
+  /** The tx that spent it, when known. */
+  by?: string;
+  /** Our cached mints dropped with it (it and every mint of ours built on it) and the names they minted. */
+  txids: string[];
+  names: string[];
+  /** The race hit a mint for THIS name (counts toward its give-up limit). */
+  own: boolean;
+};
+
 export type Progress = {
   phase: 'mining' | 'broadcasting' | 'done';
   /** The prefix mined so far and the character being mined now. */
@@ -82,6 +121,10 @@ export type RegisterDeps = {
   /** CLI: repair the wallet's own stored row for a node after createAction refused it (see nodeRow.ts). */
   fixNodeRow?: (node: LoadedNode) => Promise<NodeRowFix[]>;
   now?: () => number;
+  /** A race for a tree node was lost (see LostRace); awaited before mining goes on. */
+  onLostRace?: (e: LostRace) => void | Promise<void>;
+  /** Lost races for this name before LostRaceError (default MAX_LOST_RACES). */
+  maxLostRaces?: number;
 };
 
 const errText = (e: unknown) => {
@@ -246,6 +289,49 @@ export const outpointUnspent = async (f: Fetch, outpoint: string) => {
   return r?.status === 404;
 };
 
+/** Who spent this outpoint, per WhatsOnChain: { txid }, 'unspent' on a clear 404, null when it can't tell. */
+export const spentByTx = async (f: Fetch, outpoint: string): Promise<{ txid: string } | 'unspent' | null> => {
+  const [txid, vout] = outpoint.split(/[._]/);
+  const r = await f(`${WOC}/tx/${txid}/${vout}/spent`).catch(() => null);
+  if (!r) return null;
+  if (r.status === 404) return 'unspent';
+  if (!r.ok) return null;
+  const j = (await r.json().catch(() => null)) as { txid?: string } | null;
+  return typeof j?.txid === 'string' && j.txid ? { txid: j.txid } : null;
+};
+
+export type Race = { txid: string; parent: string; by: string };
+
+/**
+ * Did one of our cached mints lose the race for its parent node? Walks up our own mints from `txid`:
+ *   - the parent is spent by that mint: it is in the mempool or mined, and so is everything under it → alive;
+ *   - the parent is spent by ANOTHER tx: ours can never confirm. Dropped only when WhatsOnChain also says it has
+ *     never seen our tx (a lookup glitch must never throw away a live mint);
+ *   - the parent looks unspent (or its tx is one of our own unconfirmed mints): go up one mint and ask again.
+ * Null when alive or when the chain can't tell (the ghost and lag paths deal with those).
+ */
+export const findLostRace = async (f: Fetch, tree: OpnsTree, txid: string, maxHops = 16): Promise<Race | null> => {
+  let t = txid;
+  for (let hop = 0; hop < maxHops; hop++) {
+    if (tree.isAlive(t)) return null;
+    const parent = tree.parentOf(t);
+    if (!parent) return null;
+    const s = await spentByTx(f, parent);
+    if (s === null) return null;
+    if (s !== 'unspent') {
+      if (s.txid === t) {
+        tree.markAlive(t);
+        return null;
+      }
+      return (await txMissing(f, t)) ? { txid: t, parent, by: s.txid } : null;
+    }
+    const up = parent.split(/[._]/)[0];
+    if (!tree.hasTx(up)) return null;
+    t = up;
+  }
+  return null;
+};
+
 /** True only on a clear 404 from WhatsOnChain (a 429 / network error is "don't know", never "ghost"). */
 export const txMissing = async (f: Fetch, txid: string) => {
   const r = await f(`${WOC}/tx/hash/${txid}`).catch(() => null);
@@ -275,11 +361,42 @@ export const mineName = async (
   // The overlay already has a node for the whole name and it is not ours: someone (or another of our machines)
   // mined it and the name index has not caught up. Taken, not "catching up".
   if (indexed && indexed.domain === name) throw new NameTakenError(name);
-  const first = await resolveStart(deps, name, indexed);
+
+  const steps: MintStepResult[] = [];
+  const maxLost = deps.maxLostRaces ?? MAX_LOST_RACES;
+  let lost = 0;
+  /**
+   * Our mint `race.txid` can never confirm: drop it and every mint of ours built on it, tell the caller (re-queue
+   * those names, release their inputs) and count it against this name when it was this name's mint.
+   */
+  const dropRace = async (race: Race, own: boolean) => {
+    const gone = tree!.dropLost(race.txid);
+    const byUs = tree!.hasTx(race.by);
+    deps.log?.(
+      `Lost the race for name-tree node ${race.parent.slice(0, 12)}…: ${byUs ? 'another mint of ours' : "someone else's tx"} ${race.by.slice(0, 12)}… spent it, ` +
+        `so our mint ${race.txid.slice(0, 12)}…${gone.names.length ? ` (${gone.names.join(', ')})` : ''} can never confirm. Dropped ${gone.txids.length} mint(s); rebuilding from the live tree.`,
+    );
+    const hadSteps = steps.length;
+    for (let k = steps.length - 1; k >= 0; k--) if (gone.txids.includes(steps[k].txid)) steps.splice(k, 1);
+    const mine = own || steps.length < hadSteps;
+    await deps.onLostRace?.({ name, txid: race.txid, parent: race.parent, by: race.by, txids: gone.txids, names: gone.names, own: mine });
+    if (mine && ++lost >= maxLost) throw new LostRaceError(name, lost, race.by);
+  };
+  /** A cached start node whose mint lost its race is dropped and the start resolved again from the indexer. */
+  const freshStart = async (start: Start | null) => {
+    for (let k = 0; start && !start.fromIndexer && start.txid && tree && k < 8; k++) {
+      const race = await findLostRace(deps.fetch, tree, start.txid);
+      if (!race) break;
+      await dropRace(race, false);
+      start = await resolveStart(deps, name, await fetchMineNode(deps.fetch, name));
+    }
+    return start;
+  };
+
+  const first = await freshStart(await resolveStart(deps, name, indexed));
   if (!first) throw new Error(indexed ? catchingUp(name) : `No mine-tree node found for "${name}"`);
 
   const totalChars = name.length - first.domain.length;
-  const steps: MintStepResult[] = [];
   let outpoint = first.outpoint;
   let beefHint = first.beefHint;
   let fromIndexer = first.fromIndexer; // the node came from the overlay (vs our own fresh/cached child)
@@ -297,6 +414,21 @@ export const mineName = async (
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       const c = cached;
+      if (c?.txid && tree && c.outpoint === outpoint && ghosts < 5) {
+        // Lost race first: no need to wait GHOST_MS when the chain shows another tx holding its parent node.
+        const race = await findLostRace(deps.fetch, tree, c.txid);
+        if (race) {
+          ghosts++;
+          await dropRace(race, false);
+          const next = await freshStart(await resolveStart(deps, name, await fetchMineNode(deps.fetch, name)));
+          if (!next) throw new Error(catchingUp(name));
+          outpoint = next.outpoint;
+          beefHint = next.beefHint;
+          fromIndexer = next.fromIndexer;
+          cached = next.fromIndexer ? null : next;
+          continue;
+        }
+      }
       if (!c?.txid || !tree || c.outpoint !== outpoint || ghosts >= 5 || !isUnknownTx(msg)) throw e;
       if (now() - (c.at ?? now()) < GHOST_MS || !(await txMissing(deps.fetch, c.txid))) throw e;
       deps.log?.(`Cached node "${c.domain}" (${c.txid.slice(0, 12)}…) never reached the chain: dropping it and starting from the indexer`);
@@ -412,6 +544,35 @@ export const mineName = async (
       }
     } catch (e) {
       if (e instanceof StoredNodeRowError || !isDoubleSpend(e)) throw e;
+      const nodeTxid = node.outpoint.split(/[._]/)[0];
+      if (tree?.hasTx(nodeTxid)) {
+        // The node is an output of one of OUR mints. If that mint lost the race for its own parent it can never
+        // confirm: drop it (and what we built on it) and rebuild from the live tree instead of "catching up".
+        const race = await findLostRace(deps.fetch, tree, nodeTxid);
+        if (race) {
+          await dropRace(race, true);
+          if (await isTaken(deps.fetch, name)) throw new NameTakenError(name);
+          const next = await freshStart(await resolveStart(deps, name, await fetchMineNode(deps.fetch, name)));
+          if (!next || retries++ >= 6) throw new Error(catchingUp(name));
+          outpoint = next.outpoint;
+          beefHint = next.beefHint;
+          fromIndexer = next.fromIndexer;
+          cached = next.fromIndexer ? null : next;
+          continue;
+        }
+      } else if (tree) {
+        // Someone else's node, refused as spent: if the chain shows a tx that isn't ours holding it, our mint lost
+        // that race (the wallet already failed it and released its inputs). Count it; give up after maxLost.
+        const s = await spentByTx(deps.fetch, node.outpoint);
+        if (s && s !== 'unspent' && !tree.hasTx(s.txid)) {
+          deps.log?.(`Lost the race for name-tree node ${node.outpoint.slice(0, 12)}… ("${domain}") to ${s.txid.slice(0, 12)}…; rebuilding from its new head`);
+          await deps.onLostRace?.({ name, parent: node.outpoint, by: s.txid, txids: [], names: [], own: true });
+          if (++lost >= maxLost) {
+            tree.markSpent(node.outpoint);
+            throw new LostRaceError(name, lost, s.txid);
+          }
+        }
+      }
       // That node is gone (spent by someone, maybe our own unconfirmed mint): never try it again.
       tree?.markSpent(node.outpoint);
       if (await isTaken(deps.fetch, name)) throw new NameTakenError(name);

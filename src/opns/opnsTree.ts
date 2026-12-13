@@ -15,11 +15,15 @@ import type { MintStepResult } from './opnsMint.js';
  */
 
 export type CachedNode = { domain: string; outpoint: string; txid: string; beef?: string; at: number };
+/** One of our mint txs: the tree node it spent (`parent`) and the name it minted. Kept so a lost race can be traced. */
+export type CachedTx = { parent: string; domain: string; at: number };
 export type TreeState = {
   v: 1;
   nodes: Record<string, CachedNode>;
   spent: Record<string, number>;
   names: Record<string, number>;
+  /** Our mint txs by txid (added 13 Dec 2026; older files have none and fall back to the spent stamps). */
+  txs?: Record<string, CachedTx>;
 };
 
 export type KV = { getItem(k: string): string | null; setItem(k: string, v: string): void };
@@ -28,7 +32,8 @@ const KEEP_MS = 14 * 24 * 3600 * 1000;
 /** A spent mark only has to outlive the mempool: after confirmation the indexer has moved past it. */
 const SPENT_MS = 2 * 24 * 3600 * 1000;
 const norm = (op: string) => op.replace('_', '.');
-const empty = (): TreeState => ({ v: 1, nodes: {}, spent: {}, names: {} });
+const empty = (): TreeState => ({ v: 1, nodes: {}, spent: {}, names: {}, txs: {} });
+const txidOf = (op: string) => op.split(/[._]/)[0];
 /**
  * A node's BEEF (its whole ancestry, a few MB after a long run) is only a hint for our own transactions the
  * providers have not seen yet. After this long they have; loadNode fetches BEEF by txid instead. Without this the
@@ -42,6 +47,8 @@ const trimBeef = (nodes: Record<string, CachedNode>, now: number) => {
 
 export class OpnsTree {
   private s: TreeState;
+  /** Our txs the chain has shown holding their parent node (this run only): they and their ancestors are alive. */
+  private alive = new Set<string>();
 
   constructor(
     private kv: KV | null = null,
@@ -62,7 +69,8 @@ export class OpnsTree {
       const spent = Object.fromEntries(
         Object.entries(s.spent && !Array.isArray(s.spent) ? s.spent : {}).filter(([, at]) => at >= spentCut),
       );
-      return { v: 1, nodes, spent, names };
+      const txs = Object.fromEntries(Object.entries(s.txs ?? {}).filter(([, t]) => t.at >= cutoff));
+      return { v: 1, nodes, spent, names, txs };
     } catch {
       return empty();
     }
@@ -116,6 +124,7 @@ export class OpnsTree {
       delete this.s.nodes[d];
       if (this.s.names[d] === n.at) delete this.s.names[d];
     }
+    delete this.txs()[txid];
     for (const [op, at] of Object.entries(this.s.spent)) if (stamps.has(at) && !op.startsWith(txid)) delete this.s.spent[op];
     this.save();
     return true;
@@ -153,7 +162,84 @@ export class OpnsTree {
     this.s.nodes[parentDomain] = { domain: parentDomain, outpoint: `${step.txid}.0`, txid: step.txid, at };
     this.s.nodes[step.newDomain] = { domain: step.newDomain, outpoint: step.childOutpoint, txid: step.txid, beef, at };
     this.s.names[step.newDomain] = at;
+    this.txs()[step.txid] = { parent: op, domain: step.newDomain, at };
     this.save();
+  }
+
+  private txs() {
+    return (this.s.txs ??= {});
+  }
+
+  /** Every mint tx of ours the cache still knows. */
+  ourTxids(): string[] {
+    return [...new Set([...Object.keys(this.txs()), ...Object.values(this.s.nodes).map((n) => n.txid)])];
+  }
+
+  hasTx(txid: string) {
+    return txid in this.txs() || Object.values(this.s.nodes).some((n) => n.txid === txid);
+  }
+
+  /** When our mint `txid` was recorded (ms), or undefined. */
+  txAt(txid: string): number | undefined {
+    return this.txs()[txid]?.at ?? Object.values(this.s.nodes).find((n) => n.txid === txid)?.at;
+  }
+
+  /**
+   * The tree node our mint `txid` spent. Files written before 13 Dec 2026 have no `txs`: there record() stamped the
+   * spent outpoint with the node's own `at`, so the one spent mark with that stamp (and not on this tx) is it.
+   */
+  parentOf(txid: string): string | undefined {
+    const t = this.txs()[txid];
+    if (t) return t.parent;
+    const at = Object.values(this.s.nodes).find((n) => n.txid === txid)?.at;
+    if (at === undefined) return undefined;
+    const ops = Object.entries(this.s.spent)
+      .filter(([op, a]) => a === at && !op.startsWith(txid))
+      .map(([op]) => op);
+    return ops.length === 1 ? ops[0] : undefined;
+  }
+
+  markAlive(txid: string) {
+    this.alive.add(txid);
+  }
+
+  isAlive(txid: string) {
+    return this.alive.has(txid);
+  }
+
+  /**
+   * Our mint `txid` lost the race for its parent node: another tx spent that node, so ours can never confirm, and
+   * neither can any mint of ours built on it. Drop them all (nodes, names, and the spent marks on their outputs) so
+   * the next name starts from the live tree instead of waiting for them for ever (12 Dec 2026, "wap"). The mark on
+   * the parent itself stays: it really is spent. Returns the txids dropped and the names they had minted.
+   */
+  dropLost(txid: string): { txids: string[]; names: string[] } {
+    const dead = new Set([txid]);
+    const mine = this.ourTxids();
+    const parents = new Map(mine.map((t) => [t, this.parentOf(t)]));
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const t of mine) {
+        const p = parents.get(t);
+        if (!dead.has(t) && p && dead.has(txidOf(p))) grew = !!dead.add(t);
+      }
+    }
+    const names = new Set<string>();
+    for (const t of dead) {
+      const rec = this.txs()[t];
+      if (rec && this.s.names[rec.domain] === rec.at) names.add(rec.domain);
+      for (const [d, n] of Object.entries(this.s.nodes)) {
+        if (n.txid !== t) continue;
+        // The child node's domain is the name that tx minted (the restated parent is the shorter one).
+        if (this.s.names[d] === n.at && n.outpoint.endsWith('.1')) names.add(d);
+        delete this.s.nodes[d];
+      }
+      delete this.txs()[t];
+    }
+    for (const d of names) delete this.s.names[d];
+    for (const op of Object.keys(this.s.spent)) if (dead.has(txidOf(op))) delete this.s.spent[op];
+    this.save();
+    return { txids: [...dead], names: [...names] };
   }
 }
 

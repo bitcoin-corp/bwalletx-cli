@@ -743,6 +743,12 @@ program
   );
 
 // OpNS: headless batch minting from one agent account (docs/OPNS-HEADLESS.md).
+const parseMaxLost = (v?: string) => {
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!(Number.isInteger(n) && n >= 1)) throw new Error('--max-lost-races is a whole number, 1 or more');
+  return n;
+};
 const opns = program.command('opns').description('OpNS names: mint whole lists unattended from an agent account, watch, sweep');
 opns
   .command('mint <files...>')
@@ -757,14 +763,16 @@ opns
   .option('--fresh', 'forget the saved progress for this account and start a new job')
   .option('--prune', 'drop names still to do that are not in these lists (hand them to another machine)')
   .option('--lists-only', 'the --vault/--gift files only route names; they add none (a second machine)')
+  .option('--max-lost-races <n>', 'give a name up after losing this many races for its tree node to other miners (default 3)')
   .option('-q, --quiet', 'no progress line (still writes the state + report files)')
   .action(
-    run(async (files: string[], o: { account?: string; to?: string; toPay?: string; vault?: string; gift?: string; budget?: string; threads?: string; fresh?: boolean; prune?: boolean; listsOnly?: boolean; quiet?: boolean }) => {
+    run(async (files: string[], o: { account?: string; to?: string; toPay?: string; vault?: string; gift?: string; budget?: string; threads?: string; fresh?: boolean; prune?: boolean; listsOnly?: boolean; maxLostRaces?: string; quiet?: boolean }) => {
       const { opnsMint, reportPath } = await import('./opns/headless.js');
       const budgetSats = o.budget === undefined ? undefined : Number(o.budget);
       if (budgetSats !== undefined && !(Number.isInteger(budgetSats) && budgetSats > 0)) throw new Error('--budget is a whole number of sats');
       const threads = o.threads === undefined ? undefined : Number(o.threads);
-      const r = await opnsMint({ account: o.account, files, vault: o.vault, gift: o.gift, to: o.to, payTo: o.toPay, budgetSats, threads, fresh: o.fresh, prune: o.prune, listsOnly: o.listsOnly, quiet: o.quiet });
+      const maxLostRaces = parseMaxLost(o.maxLostRaces);
+      const r = await opnsMint({ account: o.account, files, vault: o.vault, gift: o.gift, to: o.to, payTo: o.toPay, budgetSats, threads, fresh: o.fresh, prune: o.prune, listsOnly: o.listsOnly, quiet: o.quiet, maxLostRaces });
       const { summarise } = await import('./opns/batch.js');
       const m = summarise(r.state);
       print({ stopped: r.stopped, error: r.error, ...m }, () =>
@@ -880,6 +888,30 @@ opns
       const { describeRepair } = await import('./opns/proofRepair.js');
       const r = await walletSync(o.account);
       print(r, () => [r.sync ? describeSync(r.sync) : 'proof sync: not available for this wallet', r.repair ? describeRepair(r.repair) : ''].filter(Boolean).join('\n'));
+    }),
+  );
+opns
+  .command('repair')
+  .description("unstick a batch waiting on a mint that lost the race for its name-tree node: drop it, re-queue its names, release its inputs; nothing is broadcast")
+  .option('-a, --account <name>', 'agent account')
+  .option('--max-lost-races <n>', 'give a name up after this many lost races (default 3)')
+  .option('--dry-run', 'only report what would be cleared')
+  .action(
+    run(async (o: { account?: string; maxLostRaces?: string; dryRun?: boolean }) => {
+      const { opnsRepair } = await import('./opns/headless.js');
+      const { describeRelease } = await import('./opns/lostRace.js');
+      const r = await opnsRepair({ account: o.account, dryRun: o.dryRun, maxLostRaces: parseMaxLost(o.maxLostRaces) });
+      print(r, () =>
+        [
+          `${r.account}: ${r.races.length ? `${r.races.length} mint(s) lost the race for their name-tree node${r.dryRun ? ' (dry run: nothing changed)' : ''}` : 'no lost races in the name-tree cache'}`,
+          ...r.races.map((x) => `  ${x.txid.slice(0, 12)}… built on ${x.parent.slice(0, 12)}…, spent first by ${x.by.slice(0, 12)}…${x.txids.length > 1 ? ` (+${x.txids.length - 1} mint(s) built on it)` : ''}${x.names.length ? `: ${x.names.join(', ')}` : ''}`),
+          r.requeued.length ? `  re-queued: ${r.requeued.join(', ')}` : '',
+          r.gaveUp.length ? `  given up (too many lost races): ${r.gaveUp.join(', ')}` : '',
+          r.clearedWait ? `  cleared the wait on "${r.clearedWait}"` : '',
+          r.wallet ? describeRelease(r.wallet) : '',
+          r.walletError ? `  wallet not changed: ${r.walletError}` : '',
+        ].filter(Boolean).join('\n'),
+      );
     }),
   );
 opns
