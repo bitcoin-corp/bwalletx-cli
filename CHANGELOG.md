@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The `opns` commands and the PC name miner are no longer part of this package.** `bwalletx sync` is unchanged
+  (it now lives in `src/walletSync.ts`), and `list` / `unlist` still handle OpNS names like any other ordinal. The
+  publish check refuses any build that would ship name-mining code.
+
 ## 0.9.0
 
 - **`bwalletx compute`: sell your computer's spare time on bComputeX.** `bwalletx compute start` pairs this machine

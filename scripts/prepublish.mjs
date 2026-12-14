@@ -49,10 +49,19 @@ const walk = (d) => {
 };
 walk(join(root, 'dist'));
 const hits = [];
+// The OpNS miner is private (bitcoin-corp/opns-miner, RB 13-14 Dec 2026): no mining code may ship in this package.
+const MINER = [/opnsPow/, /mineName\b/, /minerWorker/, /bnamesx-miner/, /opns-batch-/];
+for (const d of ['opns', 'pcminer']) {
+  try {
+    statSync(join(root, 'dist', d));
+    hits.push(`dist/${d}: OpNS miner code would ship`);
+  } catch {}
+}
 for (const f of files) {
   if (/\.test\.(js|d\.ts)$/.test(f)) hits.push(`${f}: a test file would ship`);
   const s = readFileSync(f, 'utf8');
   for (const re of [...FORBIDDEN, WIF, PEM]) if (re.test(s)) hits.push(`${f}: matches ${re}`);
+  for (const re of MINER) if (re.test(s)) hits.push(`${f}: OpNS miner code would ship (matches ${re})`);
 }
 if (hits.length) fail(`the package would ship:\n  ${hits.join('\n  ')}`);
 console.log(`prepublishOnly: v${version} clean, tagged, rebuilt, tested, scanned.`);

@@ -290,7 +290,7 @@ bwalletx listings [-a account]
 bwalletx buy-listing <outpoint> [--max-usd <n>] [-a account] [--yes] [--dry-run]
 ```
 
-These run on a key-file account's own **BRC-100 wallet** (the same local wallet `opns` and `brc100` use; fund it
+These run on a key-file account's own **BRC-100 wallet** (the same local wallet `brc100` uses; fund it
 with `bwalletx brc100 fund`). Paired accounts are refused, because their keys stay on the phone. The transactions are built
 by the same `@1sat/actions` code the bWalletX app uses:
 
@@ -321,21 +321,6 @@ MCP tools never price, buy, list or swap it: `price`, `buy`, `list`, `buy-listin
 tools refuse it with "This token is not offered in this app, or to the public." (code `NOT_OFFERED`) before any price,
 listing or wallet is read. `balance` and `listings` show it with no price ("Not priced"). `send`, `unlist` and
 balances keep working. Holders may trade it with each other in chat rooms. The list lives in `src/directoryOnly.ts`.
-
-## OpNS: mint whole name lists unattended
-
-```bash
-bwalletx opns mint lists/*.txt --vault keep.txt --gift gift.txt --to <ordinals address> --budget 72000000 -a opns
-bwalletx opns status -a opns      # progress, spent, ETA (also ~/.bwalletx/opns-batch-<account>.html)
-bwalletx opns sweep --to <address> -a opns   # cancel unsold listings, send names + remaining sats to the owner
-bwalletx opns bench               # proof-of-work speed on this machine
-```
-
-Mines every name from the agent account's own BRC-100 wallet, alphabetically (prefixes reused), re-checking each
-name right before it is mined; vault/gift names are locked straight to `--to`, the rest are listed with OrdLock v2
-at $1 / $5 / $15 by length. Resumable (`~/.bwalletx/opns-batch-<account>.json`), stops before going over `--budget`,
-Ctrl-C stops cleanly. Proof of work runs on worker threads. The covenant code is shared with bWalletX
-(`src/opns/opns*.ts`, copied with attribution). Owner runbook: [docs/OPNS-HEADLESS.md](docs/OPNS-HEADLESS.md).
 
 ## bRecordX: record Claude Code, Cursor and Codex to your key
 
