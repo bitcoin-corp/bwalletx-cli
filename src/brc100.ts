@@ -24,8 +24,8 @@ import { bsvUsd } from './market.js';
 import { appendLog, home, withSpendLock } from './store.js';
 import { utxos } from './wallet.js';
 import type { AgentKeys } from './keyfile.js';
-import { repairStaleProofs, type RepairResult } from './opns/proofRepair.js';
-import { syncProofs, type SyncResult } from './opns/proofSync.js';
+import { repairStaleProofs, type RepairResult } from './proofs/proofRepair.js';
+import { syncProofs, type SyncResult } from './proofs/proofSync.js';
 import { bearerOf, checkToken, comparisonCode, issueToken } from './servePairing.js';
 import { randomBytes } from 'node:crypto';
 
@@ -50,9 +50,9 @@ export type AgentWallet = {
   sendWaiting: () => Promise<void>;
   /** Run the monitor in the background (broadcasts, proofs, status) while a long-lived command runs. */
   startMonitor: () => void;
-  /** Re-check stored merkle proofs against the chain and re-prove any from an orphaned block (see opns/proofRepair.ts). */
+  /** Re-check stored merkle proofs against the chain and re-prove any from an orphaned block (see proofs/proofRepair.ts). */
   repairProofs?: () => Promise<RepairResult>;
-  /** Fetch merkle proofs for the wallet's unproven txs and mark them completed (see opns/proofSync.ts). */
+  /** Fetch merkle proofs for the wallet's unproven txs and mark them completed (see proofs/proofSync.ts). */
   syncProofs?: () => Promise<SyncResult>;
   close: () => Promise<void>;
   /** The wallet's own SQLite storage (knex), for `bwalletx repair` and the unsent-parent guard. */

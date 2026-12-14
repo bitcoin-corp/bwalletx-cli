@@ -1,7 +1,7 @@
 /**
  * Selling and listing from the CLI: `bwalletx list | unlist | listings | buy-listing <outpoint>`.
  *
- * Every spend goes through the account's own BRC-100 wallet (the CLI's wallet-toolbox store, as `opns` uses),
+ * Every spend goes through the account's own BRC-100 wallet (the CLI's wallet-toolbox store),
  * with the @1sat/actions builders the bWalletX app uses:
  *   - ordinals:   sellOrdinal / cancelOrdinalListing / buyOrdinal (OrdLock v2)
  *   - OpNS names: sellOpns / cancelOpnsListing (names live in their own basket)
@@ -230,10 +230,10 @@ const cancelRecorded: SellDeps['actions']['cancelRecorded'] = {
 const defaultDeps = (): SellDeps => ({
   async open(account) {
     const { brc100Account } = await import('./brc100Actions.js');
-    const { oneSatServices } = await import('./opns/headless.js');
+    const { oneSatServices } = await import('./walletSync.js');
     const { OneSatServices } = await import('@1sat/client');
     const { name, w } = await brc100Account(account);
-    // 1Sat services for token details, overlay checks and submits; BEEF from the toolbox providers (as `opns`).
+    // 1Sat services for token details, overlay checks and submits; BEEF from the toolbox providers.
     const one = new OneSatServices('main') as unknown as Record<string, unknown>;
     const beef = oneSatServices() as unknown as { getBeefForTxid: unknown };
     const services = new Proxy(one, { get: (t, p) => (p === 'getBeefForTxid' ? beef.getBeefForTxid : Reflect.get(t, p)) }) as unknown as OneSatContext['services'];
