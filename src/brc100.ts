@@ -28,6 +28,7 @@ import { repairStaleProofs, type RepairResult } from './proofs/proofRepair.js';
 import { syncProofs, type SyncResult } from './proofs/proofSync.js';
 import { bearerOf, checkToken, comparisonCode, issueToken } from './servePairing.js';
 import { randomBytes } from 'node:crypto';
+import { reservedProtocolRefusal } from './reservedProtocols.js';
 
 /** proven_tx_reqs statuses still waiting for a merkle proof (toolbox TaskCheckForProofs / TaskCheckNoSends). */
 const UNPROVEN = ['callback', 'unmined', 'sending', 'unknown', 'unconfirmed', 'nosend'];
@@ -1154,6 +1155,12 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
 
   const run = async (res: ServerResponse, call: string, args: Record<string, unknown>, host: string, origin: string, ctx: Ctx) => {
     let sats = 0;
+    // The wallet's own protocols (paymail ownership, Locks, bTrust…), in every mode: b-Aware 612/931.
+    const reservedWhy = reservedProtocolRefusal(call, args);
+    if (reservedWhy) {
+      say(`refused ${host} ${call}: ${reservedWhy}`);
+      return send(res, 400, refusal(`bwalletx serve: ${reservedWhy}`), origin);
+    }
     const hubWhy = hubProtocolRefusal(call, args, origin);
     if (hubWhy) {
       say(`refused ${host} ${call}: ${hubWhy}`);
