@@ -97,11 +97,11 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
     'list_for_sale',
     {
       description:
-        "List an ordinal, OpNS name or BSV-21 token output from a key-file account's BRC-100 wallet on the 1Sat order book (OrdLock v2), like `bwalletx list`. Gated as a $0 \"list\" action (kill switch, rate limit, strategy rules); paper mode refuses. dryRun builds only. Needs BWALLETX_PASSPHRASE (it opens the wallet, even for dryRun). Paired accounts are refused." +
+        "List an ordinal, OpNS name or BSV-21 token output from a key-file account's BRC-100 wallet on the 1Sat order book (OrdLock v2), like `bwalletx list`. Needs a loaded strategy that allows \"list\" and sets sellAboveUsd (the lowest price, checked against priceSats); otherwise refused, and the owner lists from their own terminal. Also gated by the kill switch and rate limit; paper mode refuses. dryRun builds only. Needs BWALLETX_PASSPHRASE (it opens the wallet, even for dryRun). Paired accounts are refused." +
         NOT_OFFERED_NOTE,
       inputSchema: { outpoint, priceSats: z.number().int().positive(), amount: z.string().optional().describe('BSV-21 only: tokens to list from the output (default all)'), account, dryRun },
     },
-    wrap(async (o: { outpoint: string; priceSats: number; amount?: string; account?: string; dryRun?: boolean }) => needPass(o.dryRun) ?? sell.listForSale(o)),
+    wrap(async (o: { outpoint: string; priceSats: number; amount?: string; account?: string; dryRun?: boolean }) => needPass(o.dryRun) ?? sell.listForSale({ ...o, agent: true })),
   );
   server.registerTool(
     'unlist',
