@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { evaluateGate, gateAction, rateLimited, RATE_LIMIT_PER_HOUR, type GateInput } from './gate';
+import { agentListRefusal, evaluateGate, gateAction, rateLimited, RATE_LIMIT_PER_HOUR, type GateInput } from './gate';
 import { exampleStrategy, PAPER_START_USD, type AgentLogEntry, type Loaded, type StrategyRules } from './strategy';
 import { getPaper, readLog, setAllStopped, setLoaded, writeConfig, type AccountConfig } from './store';
 
@@ -105,5 +105,22 @@ describe('gateAction with stored state', () => {
     setAllStopped(false);
     expect(readLog('t').map((e) => e.action)).toEqual(['paper-buy', 'paper-buy', 'refused', 'refused']);
     expect(gateAction('nobody', { kind: 'buy', token: 'ABC', usd: 1 }, {}, NOW).ok).toBe(false);
+  });
+});
+
+describe('agent listings (MCP list_for_sale)', () => {
+  test('need a loaded strategy that allows "list" and sets sellAboveUsd', () => {
+    expect(agentListRefusal(null)).toMatch(/only under a loaded strategy/);
+    expect(agentListRefusal(loaded('live', rules({ actions: ['buy'] })))).toMatch(/"list" isn't allowed/);
+    expect(agentListRefusal(loaded('live', rules({ actions: ['list'] })))).toMatch(/no lowest price/);
+    expect(agentListRefusal(loaded('live', rules({ actions: ['list'], sellAboveUsd: 1 })))).toBeNull();
+  });
+
+  test('the gate refuses a listing below the lowest price, even though it costs $0', () => {
+    const l = loaded('live', rules({ actions: ['list'], sellAboveUsd: 1 }));
+    const list = (priceUsd?: number) => ({ kind: 'list' as const, token: 'ABC', usd: 0, ...(priceUsd !== undefined && { priceUsd }) });
+    expect(evaluateGate(input({ loaded: l, action: list(0.000001) }))).toMatchObject({ ok: false, rule: 'sellAboveUsd' });
+    expect(evaluateGate(input({ loaded: l, action: list() }))).toMatchObject({ ok: false, rule: 'sellAboveUsd' });
+    expect(evaluateGate(input({ loaded: l, action: list(2) }))).toEqual({ ok: true, paper: false });
   });
 });

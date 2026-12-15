@@ -40,7 +40,7 @@ import {
 import { LockingScript, P2PKH, PublicKey, Transaction, type CreateActionArgs, type CreateActionOutput, type Script, type WalletInterface, type WalletOutput } from '@bsv/sdk';
 import { MARKET_FEE_ADDRESS, MARKET_FEE_RATE, marketFeeSats } from './buy.js';
 import { assertNotDirectoryOnly, isDirectoryOnly, notOffered } from './directoryOnly.js';
-import { gateAction } from './gate.js';
+import { agentListCheck, gateAction } from './gate.js';
 import { bsvUsd, outpointUnspent, overlayFee } from './market.js';
 import { allStopped, appendLog, home, readJsonFile, writeJsonFile } from './store.js';
 import { rawTx } from './wallet.js';
@@ -153,6 +153,8 @@ export type SellDeps = {
   rate: () => Promise<number>;
   overlayFee: (tokenId: string) => Promise<{ address: string; sats: number } | null>;
   gate: (name: string, a: ActionRequest) => { ok: true; paper: boolean } | { ok: false; reason: string };
+  /** Why an agent (MCP) may not list from this account, or null (gate.ts agentListRefusal). */
+  agentList: (name: string) => string | null;
   stopped: () => boolean;
   log: (name: string, e: AgentLogEntry) => void;
   records: { load: (name: string) => TokenRecord[]; save: (name: string, r: TokenRecord[]) => void };
@@ -245,6 +247,7 @@ const defaultDeps = (): SellDeps => ({
   rate: bsvUsd,
   overlayFee,
   gate: (name, a) => gateAction(name, a),
+  agentList: agentListCheck,
   stopped: allStopped,
   log: appendLog,
   records: {
@@ -320,7 +323,16 @@ const refuseSpend = (d: SellDeps, name: string, a: ActionRequest): string | null
 
 // ---------------------------------------------------------------- list
 
-export type ListOpts = { account?: string; outpoint: string; priceSats: number; amount?: string; dryRun?: boolean; confirm?: Confirm };
+export type ListOpts = {
+  account?: string;
+  outpoint: string;
+  priceSats: number;
+  amount?: string;
+  dryRun?: boolean;
+  confirm?: Confirm;
+  /** Called by an agent (MCP), not the owner at a terminal: needs a strategy with a lowest price (gate.ts agentListRefusal). */
+  agent?: boolean;
+};
 
 /** List an ordinal, an OpNS name, or BSV-21 tokens (a token output in the wallet) on the 1Sat order book. */
 export async function listForSale(o: ListOpts): Promise<SellResult> {
@@ -335,12 +347,20 @@ export async function listForSale(o: ListOpts): Promise<SellResult> {
     // A directory-only token (directoryOnly.ts, $SCAMMERS: Holder Terms 8.3): refused before any price is read.
     if (own.kind === 'token' && isDirectoryOnly(own.token.id)) return notOffered();
     if (own.listed) return { ok: false, text: `${op.us} is already listed (bwalletx unlist ${op.us})` };
+    if (o.agent) {
+      const why = d.agentList(acct.name);
+      if (why) return { ok: false, text: `Refused: ${why}` };
+    }
     const rate = await d.rate().catch(() => 0);
-    const priceText = `${o.priceSats.toLocaleString()} sats${rate ? ` (≈ ${fmtUsd((o.priceSats / 1e8) * rate)})` : ''}`;
+    if (o.agent && !(rate > 0)) return { ok: false, text: "Refused: no BSV price, so the strategy's lowest price can't be checked" };
+    const priceUsd = rate > 0 ? (o.priceSats / 1e8) * rate : undefined;
+    const priceText = `${o.priceSats.toLocaleString()} sats${priceUsd !== undefined ? ` (≈ ${fmtUsd(priceUsd)})` : ''}`;
 
     let what: string;
     let run: () => Promise<{ res: Res; built?: BuiltTx }>;
     let record: Omit<TokenRecord, 'outpoint' | 'createdAt'> | null = null;
+    // Price per token (or for the whole item) and how many, for the strategy's sellAboveUsd check.
+    let each: Pick<ActionRequest, 'priceUsd' | 'amount'> = {};
     if (own.kind === 'token') {
       const t = own.token;
       const raw = o.amount ? toRaw(o.amount, t.dec) : t.amt;
@@ -354,10 +374,13 @@ export async function listForSale(o: ListOpts): Promise<SellResult> {
       const back = decodeAnyListing(script);
       if (!back?.token || back.token.id !== t.id || back.token.amount !== raw || back.priceSats !== o.priceSats) throw new Error('Listing script failed its round-trip check');
       what = `${fromRaw(raw, t.dec)} ${t.sym ?? t.id}`;
+      const n = Number(fromRaw(raw, t.dec));
+      if (priceUsd !== undefined && n > 0) each = { priceUsd: priceUsd / n, amount: n };
       record = { tokenId: t.id, amount: raw.toString(), priceSats: o.priceSats, keyID, ...(t.sym && { sym: t.sym }), dec: t.dec };
       run = () => runAction(acct, d.actions.sendBsv21, { tokenId: t.id, recipients: [{ amount: raw.toString(), destination: { lockingScript: script.toHex() } }] }, !!o.dryRun);
     } else {
       what = own.kind === 'opns' ? `OpNS name ${op.us}` : `ordinal ${op.us}`;
+      if (priceUsd !== undefined) each = { priceUsd, amount: 1 };
       const exec = own.kind === 'opns' ? d.actions.sellOpns : d.actions.sellOrdinal;
       run = () => runAction(acct, exec, { id: own.id, price: o.priceSats }, !!o.dryRun);
     }
@@ -366,7 +389,13 @@ export async function listForSale(o: ListOpts): Promise<SellResult> {
       const { built } = await run();
       return { ok: true, dryRun: true, built, text: `Dry run: list ${what} for ${priceText} from ${acct.name}. Built a ${built!.inputs}-input, ${built!.outputs.length}-output listing (OrdLock v2); nothing signed, nothing broadcast.` };
     }
-    const refused = refuseSpend(d, acct.name, { kind: 'list', token: own.token?.id ?? (own.kind === 'opns' ? 'opns' : 'ordinal'), ...(own.token?.sym && { ticker: own.token.sym }), usd: 0 });
+    const refused = refuseSpend(d, acct.name, {
+      kind: 'list',
+      token: own.token?.id ?? (own.kind === 'opns' ? 'opns' : 'ordinal'),
+      ...(own.token?.sym && { ticker: own.token.sym }),
+      usd: 0,
+      ...each,
+    });
     if (refused) return { ok: false, text: refused };
     if (o.confirm && !(await o.confirm(`List ${what} for ${priceText} from ${acct.name}? Anyone can buy it at that price until you unlist it.`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
     const { res } = await run();

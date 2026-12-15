@@ -121,6 +121,7 @@ function setup(baskets: Baskets, over: Partial<SellDeps> = {}) {
     rate: async () => 50,
     overlayFee: async () => ({ address: addr(), sats: 1000 }),
     gate: calls.gate,
+    agentList: () => null,
     stopped: () => false,
     log: calls.log,
     records: { load: () => records, save: (_n, r) => void (records = r) },
@@ -175,6 +176,25 @@ describe('list', () => {
     expect(t.actions.sellOrdinal.execute.mock.calls[0]![1]).toEqual({ id: 'o1', price: 1000 });
     await listForSale({ outpoint: `${TXID}_2`, priceSats: 2000, dryRun: true });
     expect(t.actions.sellOpns.execute.mock.lastCall![1]).toEqual({ id: 'n1', price: 2000 });
+  });
+
+  test('an agent (MCP) listing needs a strategy with a lowest price, and the gate gets the price', async () => {
+    const t = setup({ [ORDINALS_BASKET]: [out(`${TXID}.0`, ['id:o1'])], [BSV21_BASKET]: [tokenOut(`${TXID}.1`)] }, { agentList: () => 'no strategy' });
+    const r = await listForSale({ outpoint: `${TXID}_0`, priceSats: 1, agent: true });
+    expect(r).toMatchObject({ ok: false, text: 'Refused: no strategy' });
+    expect(t.calls.gate).not.toHaveBeenCalled();
+    expect(t.actions.sellOrdinal.execute).not.toHaveBeenCalled();
+    // Without a BSV price the lowest price can't be checked.
+    setup({ [ORDINALS_BASKET]: [out(`${TXID}.0`, ['id:o1'])] }, { agentList: () => null, rate: async () => 0 });
+    expect((await listForSale({ outpoint: `${TXID}_0`, priceSats: 1, agent: true })).text).toMatch(/no BSV price/);
+    // Allowed: the gate sees USD per item (ordinal) or per token (50 TEST for 25,000 sats at $50 = $0.25 each).
+    const u = setup({ [ORDINALS_BASKET]: [out(`${TXID}.0`, ['id:o1'])], [BSV21_BASKET]: [tokenOut(`${TXID}.1`)] }, { agentList: () => null });
+    expect((await listForSale({ outpoint: `${TXID}_0`, priceSats: 1_000_000, agent: true })).ok).toBe(true);
+    expect(u.calls.gate).toHaveBeenLastCalledWith('agent', expect.objectContaining({ kind: 'list', usd: 0, priceUsd: 0.5, amount: 1 }));
+    expect((await listForSale({ outpoint: `${TXID}_1`, priceSats: 25_000, agent: true })).ok).toBe(true);
+    const last = u.calls.gate.mock.lastCall as unknown as [string, { priceUsd: number; amount: number }];
+    expect(last[1].amount).toBe(50);
+    expect(last[1].priceUsd).toBeCloseTo(0.00025);
   });
 
   test('refusals: paper mode, not owned, already listed, too many tokens', async () => {

@@ -107,6 +107,20 @@ export const evaluateGate = ({ account, stopAll, log, loaded, book, action: a, e
 };
 
 /**
+ * An agent (MCP) listing has no dollar cost to cap, so caps and approve-above never see it: a 1-sat listing of a
+ * valuable item would pass. An agent may list only under a loaded strategy that allows "list" and sets a lowest
+ * price (sellAboveUsd); the gate then checks the price (and, live, that the owner signed the strategy).
+ */
+export const agentListRefusal = (loaded: Loaded | null): string | null => {
+  const yourself = 'list it yourself in your own terminal (bwalletx list <outpoint> --price <sats>)';
+  if (!loaded) return `An agent can list only under a loaded strategy that allows "list" and sets sellAboveUsd; ${yourself}`;
+  if (!loaded.strategy.rules.actions.includes('list')) return `"list" isn't allowed by this strategy; ${yourself}`;
+  if (loaded.strategy.rules.sellAboveUsd === undefined) return `This strategy sets no lowest price (sellAboveUsd); ${yourself}`;
+  return null;
+};
+export const agentListCheck = (name: string) => agentListRefusal(getLoaded(name));
+
+/**
  * Gate against stored state for an account; persists the log entry and paper book.
  * The account's limits are the EFFECTIVE ones: the tighter of the owner-signed ceiling and config.json, so a hand
  * edit to config.json can't loosen anything (owner.ts). Approve-above is part of that and is never skipped here:
