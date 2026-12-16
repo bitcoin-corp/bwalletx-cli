@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { OrdLockV2 } from '@1sat/templates';
 import { BSV21_BASKET, OPNS_BASKET, ORDINALS_BASKET, buildBsv21CustomInstructions } from '@1sat/actions';
 import { P2PKH, PrivateKey, Transaction, type CreateActionArgs, type WalletOutput } from '@bsv/sdk';
@@ -20,6 +23,11 @@ import {
   type TokenRecord,
 } from './sell';
 import { MARKET_FEE_ADDRESS, MARKET_FEE_RATE } from './buy';
+
+// Live flows take the real spend lock (a directory under BWALLETX_HOME): keep it in a throwaway home.
+const HOME = mkdtempSync(join(tmpdir(), 'bwx-sell-'));
+process.env.BWALLETX_HOME = HOME;
+afterAll(() => rmSync(HOME, { recursive: true, force: true }));
 
 const TXID = 'cd'.repeat(32);
 const TOKEN = `${'ab'.repeat(32)}_0`;
@@ -95,6 +103,7 @@ function setup(baskets: Baskets, over: Partial<SellDeps> = {}) {
   const calls = {
     gate: vi.fn((): { ok: true; paper: boolean } | { ok: false; reason: string } => ({ ok: true, paper: false })),
     log: vi.fn(),
+    preBroadcast: vi.fn((_name: string, _usd: number, _what: string) => undefined),
     sendWaiting: vi.fn(async () => undefined),
     close: vi.fn(async () => undefined),
   };
@@ -123,6 +132,7 @@ function setup(baskets: Baskets, over: Partial<SellDeps> = {}) {
     gate: calls.gate,
     agentList: () => null,
     stopped: () => false,
+    preBroadcast: calls.preBroadcast,
     log: calls.log,
     records: { load: () => records, save: (_n, r) => void (records = r) },
     actions: actions as never,

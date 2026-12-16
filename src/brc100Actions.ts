@@ -1,7 +1,7 @@
 /** BRC-100 wallet operations shared by the CLI (`bwalletx brc100 …`) and the MCP server. */
 import { P2PKH, PrivateKey } from '@bsv/sdk';
 import { unlock } from './actions.js';
-import { gateAction } from './gate.js';
+import { gateAction, preBroadcastCheck } from './gate.js';
 import { bsvUsd } from './market.js';
 import { isPaired, readPairing } from './paired.js';
 import { appendLog, readConfig, resolveAccount, withSpendLock } from './store.js';
@@ -84,6 +84,8 @@ async function withdrawLocked(
   const g = gateAction(name, { kind: 'send', token: 'BSV', usd, to: o.address });
   if (!g.ok) throw new Error(`Refused: ${g.reason}`);
   if (g.paper) throw new Error('Paper mode: nothing is signed');
+  // createAction with acceptDelayedBroadcast:false signs AND broadcasts: STOP, the stop flag and the cap are read again.
+  preBroadcastCheck(name, usd, `withdraw to ${o.address}`);
   const r = await w.wallet.createAction(
     { description: 'bwalletx withdraw', outputs: [{ lockingScript: new P2PKH().lock(o.address).toHex(), satoshis: sats, outputDescription: 'withdraw' }], options: { acceptDelayedBroadcast: false } },
     'bwalletx-cli',

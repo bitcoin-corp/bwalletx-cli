@@ -22,7 +22,7 @@
  * the gate runs unattended without the PIN, so a PIN-derived signature key does the same job and can be checked.)
  */
 import { createHash, createPrivateKey, createPublicKey, randomBytes, scryptSync, sign as edSign, timingSafeEqual, verify as edVerify, type KeyObject } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_DAILY_CAP_USD, home, RATE_LIMIT_PER_HOUR } from './limits.js';
 import type { Loaded } from './strategy.js';
@@ -92,6 +92,18 @@ export const canonical = (v: unknown): string => {
     .join(',')}}`;
 };
 
+/**
+ * Is the file there? Fails closed: only "no such file" means no. A file that can't be checked (permissions, I/O)
+ * counts as there, so reading it then fails and the state is "tampered" (stopped), never "unset" (no owner limits).
+ */
+const present = (file: string) => {
+  try {
+    statSync(file);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException)?.code !== 'ENOENT';
+  }
+};
 const readJson = (file: string): unknown => {
   try {
     return JSON.parse(readFileSync(file, 'utf8'));
@@ -197,8 +209,8 @@ export const writeSettings = (body: SettingsBody, priv: KeyObject) => {
 
 /** Where the owner protection stands right now. Cheap: two small files and one Ed25519 verify. */
 export function readOwnerState(): OwnerState {
-  const ownerExists = existsSync(ownerPath());
-  const rawSettings = existsSync(settingsPath()) ? readJson(settingsPath()) : undefined;
+  const ownerExists = present(ownerPath());
+  const rawSettings = present(settingsPath()) ? readJson(settingsPath()) : undefined;
   const settings = rawSettings === undefined ? null : validSettings(rawSettings);
   if (!ownerExists) {
     if (rawSettings !== undefined) return { state: 'tampered', why: 'owner.json is missing but signed settings exist', owner: null, settings };

@@ -7,7 +7,7 @@
  *   log/<name>.jsonl               activity log, one JSON entry per line (oldest first)
  *   STOP                           kill switch: while it exists every spending action is refused
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { home } from './limits.js';
 import { breakSealForStop, ownerForcesStop } from './owner.js';
@@ -101,10 +101,19 @@ export const appendLog = (name: string, e: AgentLogEntry) => {
   ensure(p('log'));
   appendFileSync(logFile(name), JSON.stringify(e) + '\n', { mode: 0o600 });
 };
-/** Entries oldest first. */
+/**
+ * Entries oldest first. No log yet = no entries; a log that is there but can't be read throws, so the daily cap and
+ * rate limit never read an unreadable log as "nothing spent today" (fails closed).
+ */
 export const readLog = (name: string): AgentLogEntry[] => {
-  if (!existsSync(logFile(name))) return [];
-  return readFileSync(logFile(name), 'utf8')
+  let text: string;
+  try {
+    text = readFileSync(logFile(name), 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new Error(`Can't read the activity log for ${name}: ${(e as Error).message}`);
+  }
+  return text
     .split('\n')
     .filter(Boolean)
     .flatMap((l) => {
@@ -118,6 +127,25 @@ export const readLog = (name: string): AgentLogEntry[] => {
 
 // ---- strategy + paper ----
 export const getLoaded = (name: string) => readJson<Loaded>(p('strategies', `${safe(name)}.json`));
+/**
+ * The loaded strategy for the spending gate: none when there is no file, but a file that is there and can't be read
+ * or parsed throws, so a broken strategy is never read as "no strategy" (which would drop its rules).
+ */
+export const getLoadedStrict = (name: string): Loaded | null => {
+  const f = p('strategies', `${safe(name)}.json`);
+  let text: string;
+  try {
+    text = readFileSync(f, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new Error(`Can't read the loaded strategy for ${name}: ${(e as Error).message}`);
+  }
+  try {
+    return JSON.parse(text) as Loaded;
+  } catch (e) {
+    throw new Error(`The loaded strategy for ${name} is not valid JSON (${(e as Error).message}); unload it or load it again`);
+  }
+};
 export const setLoaded = (name: string, l: Loaded | null) => {
   const f = p('strategies', `${safe(name)}.json`);
   if (l) writeJson(f, l);
@@ -134,10 +162,29 @@ export const setPaper = (name: string, b: PaperBook | null) => {
 // ---- kill switch ----
 const stopFile = () => p('STOP');
 /**
- * Stopped when the STOP file exists, or when the owner-signed settings say so or can't be verified
- * (owner.ts: a missing or broken signature is the most restrictive state). Deleting STOP alone never resumes.
+ * Is the STOP file there? Fails closed: only "no such file" means no. Any other error (permissions, I/O, a symlink
+ * loop) reads as stopped. existsSync would say false for those, and an unreadable STOP would let spends through.
  */
-export const allStopped = () => existsSync(stopFile()) || ownerForcesStop();
+const stopFilePresent = () => {
+  try {
+    statSync(stopFile());
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException)?.code !== 'ENOENT';
+  }
+};
+/**
+ * Stopped when the STOP file exists (or can't be checked), or when the owner-signed settings say so or can't be
+ * verified (owner.ts: a missing or broken signature is the most restrictive state). Deleting STOP alone never resumes.
+ * Anything that throws while checking reads as stopped.
+ */
+export const allStopped = () => {
+  try {
+    return stopFilePresent() || ownerForcesStop();
+  } catch {
+    return true;
+  }
+};
 /**
  * Stopping is a tightening: anyone may do it (CLI, MCP, agent), no PIN. It also breaks the owner signature,
  * so removing the STOP file by hand does not resume anything. Turning it off (`on = false`) only removes the
