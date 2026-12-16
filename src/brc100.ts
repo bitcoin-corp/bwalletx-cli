@@ -19,9 +19,9 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import type { CreateActionArgs, WalletInterface } from '@bsv/sdk';
 import type { Wallet } from '@bsv/wallet-toolbox';
-import { gateAction } from './gate.js';
+import { gateAction, preBroadcastCheck, StoppedBeforeSending } from './gate.js';
 import { bsvUsd } from './market.js';
-import { appendLog, home, withSpendLock } from './store.js';
+import { allStopped, appendLog, home, withSpendLock } from './store.js';
 import { utxos } from './wallet.js';
 import type { AgentKeys } from './keyfile.js';
 import { repairStaleProofs, type RepairResult } from './proofs/proofRepair.js';
@@ -59,6 +59,22 @@ export type AgentWallet = {
   /** The wallet's own SQLite storage (knex), for `bwalletx repair` and the unsent-parent guard. */
   db?: import('./repair.js').Db;
 };
+
+/** The part of the toolbox Monitor that schedules its tasks. */
+export type MonitorTasks = { _tasks: { name: string; trigger: (now: number) => { run: boolean } }[] };
+
+/**
+ * The toolbox monitor broadcasts queued (delayed) txs in the background (its SendWaiting task, the only task that
+ * posts to the network; CheckForProofs only re-queues for it). While STOP is on it must send nothing: the task's
+ * trigger says "not now", so queued txs stay queued until `bwalletx resume`. Proof and status tasks keep running.
+ */
+export function holdSendsWhileStopped(monitor: MonitorTasks, stopped: () => boolean = allStopped) {
+  for (const task of monitor._tasks) {
+    if (task.name !== 'SendWaiting') continue;
+    const trigger = task.trigger.bind(task);
+    task.trigger = (now: number) => (stopped() ? { run: false } : trigger(now));
+  }
+}
 
 /** The storage the bWalletX app syncs every account to (1Sat Storage). */
 export const SHARED_STORAGE_URL = 'https://wallet.1sat.app';
@@ -108,6 +124,7 @@ export async function openWallet(account: string, keys: AgentKeys): Promise<Agen
   await storage.addWalletStorageProvider(active);
   const monitor = new Monitor(Monitor.createDefaultWalletMonitorOptions('main', storage, services));
   monitor.addDefaultTasks();
+  holdSendsWhileStopped(monitor as unknown as MonitorTasks);
   // `as never`: same CJS class at runtime; TypeScript only sees the ESM typings for our require.
   const wallet = new toolbox.Wallet({ chain: 'main', keyDeriver: keyDeriver as never, storage, services, monitor });
   return {
@@ -116,6 +133,8 @@ export async function openWallet(account: string, keys: AgentKeys): Promise<Agen
     payAddress: rootKey.toAddress(),
     db: knex as unknown as import('./repair.js').Db,
     sendWaiting: async () => {
+      // A queued (delayed) tx is broadcast here: never while STOP is on. It stays queued until `bwalletx resume`.
+      if (allStopped()) return;
       await monitor.runTask('SendWaiting').catch(() => undefined);
     },
     startMonitor: () => {
@@ -929,6 +948,13 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       const g = gateAction(o.account, { kind: 'send', token: 'BSV', usd: call === 'createAction' ? totalUsd : feeUsd, to: host });
       if (!g.ok) return await refuse(g.reason);
       if (g.paper) return await refuse('paper mode: nothing is signed');
+      // Last check before the send step hands it to the network: STOP, the stop flag and the cap, read again.
+      try {
+        preBroadcastCheck(o.account, call === 'createAction' ? totalUsd : feeUsd, `${host} ${call} ${txid}`);
+      } catch (e) {
+        if (e instanceof StoppedBeforeSending) return await refuse(e.message);
+        throw e;
+      }
       sessionSpentUsd += feeUsd;
     } catch (e) {
       if (txid) await w.call('abortAction', { reference: txid }, host).catch(() => undefined);
@@ -1221,6 +1247,17 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       if (g.paper) return send(res, 400, refusal('bWalletX agent is in paper mode: nothing is signed'), origin);
       sessionSpentUsd += usd; // reserved under the spend lock; a failed sign below gives it back
       reservedUsd = usd;
+    }
+    if (call === 'signAction') {
+      // signAction completes (and may send) a tx built earlier, so it is a spend too: same gate as createAction. Its
+      // amount isn't in the args (the outputs were counted at createAction; local mode checks the fee after signing
+      // below), so it is gated at $0: the kill switch, the account's stop flag, the rate limit and the strategy.
+      const g = gateAction(o.account, { kind: 'send', token: 'BSV', usd: 0, to: host });
+      if (!g.ok) {
+        say(`REFUSED ${host} signAction: ${g.reason}`);
+        return send(res, 400, refusal(`bWalletX agent refused: ${g.reason}`), origin);
+      }
+      if (g.paper) return send(res, 400, refusal('bWalletX agent is in paper mode: nothing is signed'), origin);
     }
 
     const acts = call === 'createAction' || call === 'signAction';

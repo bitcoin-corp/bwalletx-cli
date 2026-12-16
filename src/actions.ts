@@ -5,7 +5,7 @@ import { bsvBalanceSats, bsvUsd, listings, normTokenId, outpointUnspent, overlay
 import { P2PKH, PrivateKey, Transaction } from '@bsv/sdk';
 import { buildPurchase, marketFeeSats, verifyPurchase } from './buy.js';
 import { getPassphrase } from './passphrase.js';
-import { gateAction } from './gate.js';
+import { gateAction, preBroadcastCheck, StoppedBeforeSending } from './gate.js';
 import { callPhone } from './paired.js';
 import { DIRECTORY_LINE, NotOfferedError, isDirectoryOnly, notOffered } from './directoryOnly.js';
 
@@ -175,6 +175,8 @@ async function sendLocked(a: AccountConfig, usd: number, to: string, opts: { pas
     // Belt and braces: whatever resolved the destination, sign only outputs that add up to exactly what was asked.
     dest.outputs = checkPaymentOutputs(to, dest.outputs, sats);
     const tx = await buildSend(keys.payPk, dest, opts.satsPerKb ?? readConfig().satsPerKb ?? DEFAULT_SATS_PER_KB);
+    // Unlock, paymail and build took time: STOP, the account's stop flag and the cap are read again right here.
+    preBroadcastCheck(a.name, usd, `send to ${to}`);
     handedOut = true;
     let txid: string;
     if (dest.p2p) {
@@ -184,6 +186,8 @@ async function sendLocked(a: AccountConfig, usd: number, to: string, opts: { pas
     appendLog(a.name, { at: Date.now(), action: 'send', detail: `Sent $${usd.toFixed(2)} (${sats} sats) to ${to}`, usd, txid, ...(rule && { rule }) });
     return { ok: true, text: `Sent $${usd.toFixed(2)} (${sats} sats) to ${to}`, txid, sats };
   } catch (e) {
+    // Refused just before sending: already logged (stop-effective / refused), nothing left the machine.
+    if (e instanceof StoppedBeforeSending) return { ok: false, text: e.message };
     const msg = e instanceof Error ? e.message : String(e);
     appendLog(a.name, { at: Date.now(), action: 'failed', detail: `Send $${usd.toFixed(2)} to ${to} failed: ${msg}${handedOut ? ' (may have been broadcast: counted against the cap)' : ''}`, usd: handedOut ? usd : 0 });
     return { ok: false, text: `Send failed: ${msg}` };
@@ -293,6 +297,8 @@ async function buyLocked(a: AccountConfig, id: string, maxUsd: number, now: numb
     const q = `Buy ${+pick.tokens.toFixed(6)} ${name} for $${allUsd.toFixed(2)} (${v.payoutSats} sats to seller + ${v.marketFeeSats} market fee${ovFee ? ` + ${ovFee.sats} overlay fee` : ''} + ${v.networkFee} network fee) from ${a.name}?`;
     if (opts.confirm && !(await opts.confirm(q))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
     if (!(await outpointUnspent(pick.outpoint))) return fail('listing was just bought or cancelled');
+    // The build and the confirm prompt took time: STOP, the stop flag and the cap are read again, for the real total.
+    preBroadcastCheck(a.name, allUsd, `buy ${name}`);
     handedOut = true;
     const txid = await broadcast(tx);
     try {
@@ -304,6 +310,8 @@ async function buyLocked(a: AccountConfig, id: string, maxUsd: number, now: numb
     appendLog(a.name, { at: Date.now(), action: 'buy', detail, usd: allUsd, txid, ...(rule && { rule }) });
     return { ok: true, text: detail, txid, outpoint: pick.outpoint, sats: v.totalSats };
   } catch (e) {
+    // Refused just before sending: already logged (stop-effective / refused), nothing left the machine.
+    if (e instanceof StoppedBeforeSending) return { ok: false, text: e.message };
     return fail(e instanceof Error ? e.message : String(e));
   }
 }

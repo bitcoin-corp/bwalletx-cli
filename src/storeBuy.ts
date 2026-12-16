@@ -14,9 +14,9 @@
  * Env: BWALLETX_STORE_API (default https://pay.bwallet.space).
  */
 import { Utils, type CreateActionArgs, type WalletInterface } from '@bsv/sdk';
-import { gateAction } from './gate.js';
+import { gateAction, preBroadcastCheck, StoppedBeforeSending } from './gate.js';
 import { bsvUsd } from './market.js';
-import { allStopped, appendLog } from './store.js';
+import { allStopped, appendLog, withSpendLock } from './store.js';
 import { dryRunWallet, summariseArgs, type BuiltTx } from './sell.js';
 import type { ActionRequest, AgentLogEntry } from './strategy.js';
 
@@ -49,6 +49,10 @@ export type StoreDeps = {
   rate: () => Promise<number>;
   gate: (name: string, a: ActionRequest) => { ok: true; paper: boolean } | { ok: false; reason: string };
   stopped: () => boolean;
+  /** The last check right before the payment is broadcast (gate.ts preBroadcastCheck): throws to refuse. */
+  recheck: (name: string, usd: number, what: string) => void;
+  /** The account's spend lock (store.ts withSpendLock), shared with send / buy / serve across processes. */
+  lock: <T>(name: string, fn: () => Promise<T>) => Promise<T>;
   log: (name: string, e: AgentLogEntry) => void;
   now: () => number;
   /** Waits between repeats of a pending claim. */
@@ -67,6 +71,8 @@ const defaultDeps = (): StoreDeps => ({
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   gate: (name, a) => gateAction(name, a),
   stopped: allStopped,
+  recheck: preBroadcastCheck,
+  lock: (name, fn) => withSpendLock(name, fn),
   log: appendLog,
   now: () => Date.now(),
 });
@@ -229,6 +235,16 @@ export async function buy(o: BuyOpts): Promise<BuyResult> {
       const built = dry.captured[0] ? summariseArgs(dry.captured[0]) : undefined;
       return { ok: true, dryRun: true, quote: q, built, text: `Dry run: buy ${label}. Nothing signed, nothing broadcast.` };
     }
+    // Gate → build → last check → broadcast → claim, under the account's spend lock: two buys (or a buy and a send)
+    // can't both pass the daily cap on the same remaining amount.
+    return await d.lock(acct.name, () => paidBuy(d, acct, o, q, args, label));
+  } finally {
+    await acct.close();
+  }
+}
+
+async function paidBuy(d: StoreDeps, acct: StoreAccount, o: BuyOpts, q: Quote, args: CreateActionArgs, label: string): Promise<BuyResult> {
+  {
     const g = d.gate(acct.name, { kind: 'buy', token: 'bwalletx-store', usd: q.usd });
     if (!g.ok) return { ok: false, text: `Refused: ${g.reason}`, quote: q };
     if (g.paper) return { ok: false, text: 'Paper mode: nothing is signed (load the strategy --live, or unload it)', quote: q };
@@ -247,6 +263,17 @@ export async function buy(o: BuyOpts): Promise<BuyResult> {
       await callStatus(d, 'buy', await claimBody(true));
     } catch (e) {
       await acct.wallet.abortAction({ reference: txid }).catch(() => null);
+      failed(`not sent, released: ${e instanceof Error ? e.message : String(e)}`);
+      throw e;
+    }
+
+    // Last check before anything is broadcast: the intent took a network round trip. STOP, the stop flag and the cap
+    // are read again; a refusal releases the payment (nothing was posted yet).
+    try {
+      d.recheck(acct.name, q.usd, `Store buy ${o.product}`);
+    } catch (e) {
+      await acct.wallet.abortAction({ reference: txid }).catch(() => null);
+      if (e instanceof StoppedBeforeSending) return { ok: false, text: e.message, quote: q };
       failed(`not sent, released: ${e instanceof Error ? e.message : String(e)}`);
       throw e;
     }
@@ -296,7 +323,5 @@ export async function buy(o: BuyOpts): Promise<BuyResult> {
       quote: q,
       result: claim?.body,
     };
-  } finally {
-    await acct.close();
   }
 }

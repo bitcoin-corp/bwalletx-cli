@@ -40,9 +40,9 @@ import {
 import { LockingScript, P2PKH, PublicKey, Transaction, type CreateActionArgs, type CreateActionOutput, type Script, type WalletInterface, type WalletOutput } from '@bsv/sdk';
 import { MARKET_FEE_ADDRESS, MARKET_FEE_RATE, marketFeeSats } from './buy.js';
 import { assertNotDirectoryOnly, isDirectoryOnly, notOffered } from './directoryOnly.js';
-import { agentListCheck, gateAction } from './gate.js';
+import { agentListCheck, gateAction, preBroadcastCheck } from './gate.js';
 import { bsvUsd, outpointUnspent, overlayFee } from './market.js';
-import { allStopped, appendLog, home, readJsonFile, writeJsonFile } from './store.js';
+import { allStopped, appendLog, home, readJsonFile, withSpendLock, writeJsonFile } from './store.js';
 import { rawTx } from './wallet.js';
 import type { AgentLogEntry, ActionRequest } from './strategy.js';
 
@@ -156,6 +156,13 @@ export type SellDeps = {
   /** Why an agent (MCP) may not list from this account, or null (gate.ts agentListRefusal). */
   agentList: (name: string) => string | null;
   stopped: () => boolean;
+  /**
+   * The last check right before a live action is handed to the wallet to sign and send (gate.ts preBroadcastCheck):
+   * STOP, the account's stopped flag, the cap and rate limit, read again. Throws to refuse.
+   */
+  preBroadcast: (name: string, usd: number, what: string) => void;
+  /** One spend at a time per account (store.ts withSpendLock), as send/buy do, so parallel calls can't all pass the cap. */
+  lock: <T>(name: string, fn: () => Promise<T>) => Promise<T>;
   log: (name: string, e: AgentLogEntry) => void;
   records: { load: (name: string) => TokenRecord[]; save: (name: string, r: TokenRecord[]) => void };
   actions: {
@@ -249,6 +256,8 @@ const defaultDeps = (): SellDeps => ({
   gate: (name, a) => gateAction(name, a),
   agentList: agentListCheck,
   stopped: allStopped,
+  preBroadcast: (name, usd, what) => preBroadcastCheck(name, usd, what),
+  lock: withSpendLock,
   log: appendLog,
   records: {
     load: (name) => readJsonFile<TokenRecord[]>(recordsPath(name)) ?? [],
@@ -321,6 +330,16 @@ const refuseSpend = (d: SellDeps, name: string, a: ActionRequest): string | null
   return null;
 };
 
+/** The last check before the wallet signs and sends (gate.ts preBroadcastCheck): the refusal text, or null. */
+const stoppedBeforeSending = (d: SellDeps, name: string, usd: number, what: string): string | null => {
+  try {
+    d.preBroadcast(name, usd, what);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+};
+
 // ---------------------------------------------------------------- list
 
 export type ListOpts = {
@@ -342,74 +361,81 @@ export async function listForSale(o: ListOpts): Promise<SellResult> {
   if (!o.dryRun && d.stopped()) return { ok: false, text: 'Refused: all agents are stopped (bwalletx resume)' };
   const acct = await d.open(o.account);
   try {
-    const own = await findOwned(acct.ctx, op.dot);
-    if (!own) return { ok: false, text: `${op.us} is not in ${acct.name}'s wallet (ordinals, OpNS names or BSV-21 tokens)` };
-    // A directory-only token (directoryOnly.ts, $SCAMMERS: Holder Terms 8.3): refused before any price is read.
-    if (own.kind === 'token' && isDirectoryOnly(own.token.id)) return notOffered();
-    if (own.listed) return { ok: false, text: `${op.us} is already listed (bwalletx unlist ${op.us})` };
-    if (o.agent) {
-      const why = d.agentList(acct.name);
-      if (why) return { ok: false, text: `Refused: ${why}` };
-    }
-    const rate = await d.rate().catch(() => 0);
-    if (o.agent && !(rate > 0)) return { ok: false, text: "Refused: no BSV price, so the strategy's lowest price can't be checked" };
-    const priceUsd = rate > 0 ? (o.priceSats / 1e8) * rate : undefined;
-    const priceText = `${o.priceSats.toLocaleString()} sats${priceUsd !== undefined ? ` (≈ ${fmtUsd(priceUsd)})` : ''}`;
+    // Live: one spend at a time per account (as send and buy do), so parallel calls can't all pass the cap.
+    const body = async (): Promise<SellResult> => {
+      const own = await findOwned(acct.ctx, op.dot);
+      if (!own) return { ok: false, text: `${op.us} is not in ${acct.name}'s wallet (ordinals, OpNS names or BSV-21 tokens)` };
+      // A directory-only token (directoryOnly.ts, $SCAMMERS: Holder Terms 8.3): refused before any price is read.
+      if (own.kind === 'token' && isDirectoryOnly(own.token.id)) return notOffered();
+      if (own.listed) return { ok: false, text: `${op.us} is already listed (bwalletx unlist ${op.us})` };
+      if (o.agent) {
+        const why = d.agentList(acct.name);
+        if (why) return { ok: false, text: `Refused: ${why}` };
+      }
+      const rate = await d.rate().catch(() => 0);
+      if (o.agent && !(rate > 0)) return { ok: false, text: "Refused: no BSV price, so the strategy's lowest price can't be checked" };
+      const priceUsd = rate > 0 ? (o.priceSats / 1e8) * rate : undefined;
+      const priceText = `${o.priceSats.toLocaleString()} sats${priceUsd !== undefined ? ` (≈ ${fmtUsd(priceUsd)})` : ''}`;
 
-    let what: string;
-    let run: () => Promise<{ res: Res; built?: BuiltTx }>;
-    let record: Omit<TokenRecord, 'outpoint' | 'createdAt'> | null = null;
-    // Price per token (or for the whole item) and how many, for the strategy's sellAboveUsd check.
-    let each: Pick<ActionRequest, 'priceUsd' | 'amount'> = {};
-    if (own.kind === 'token') {
-      const t = own.token;
-      const raw = o.amount ? toRaw(o.amount, t.dec) : t.amt;
-      if (raw === null) throw new Error(`--amount must be a positive number with at most ${t.dec} decimals`);
-      if (raw > t.amt) throw new Error(`That output holds ${fromRaw(t.amt, t.dec)} ${t.sym ?? 'tokens'}; can't list ${fromRaw(raw, t.dec)}`);
-      const keyID = cancelKeyID(t.id);
-      const { publicKey } = await acct.ctx.wallet.getPublicKey({ protocolID: P1SAT_PROTOCOL, keyID, counterparty: 'self', forSelf: true });
-      const cancel = PublicKey.fromString(publicKey).toAddress();
-      const pay = await defaultPayAddress(acct.ctx);
-      const script = buildListingScript(t.id, raw, cancel, pay, o.priceSats);
-      const back = decodeAnyListing(script);
-      if (!back?.token || back.token.id !== t.id || back.token.amount !== raw || back.priceSats !== o.priceSats) throw new Error('Listing script failed its round-trip check');
-      what = `${fromRaw(raw, t.dec)} ${t.sym ?? t.id}`;
-      const n = Number(fromRaw(raw, t.dec));
-      if (priceUsd !== undefined && n > 0) each = { priceUsd: priceUsd / n, amount: n };
-      record = { tokenId: t.id, amount: raw.toString(), priceSats: o.priceSats, keyID, ...(t.sym && { sym: t.sym }), dec: t.dec };
-      run = () => runAction(acct, d.actions.sendBsv21, { tokenId: t.id, recipients: [{ amount: raw.toString(), destination: { lockingScript: script.toHex() } }] }, !!o.dryRun);
-    } else {
-      what = own.kind === 'opns' ? `OpNS name ${op.us}` : `ordinal ${op.us}`;
-      if (priceUsd !== undefined) each = { priceUsd, amount: 1 };
-      const exec = own.kind === 'opns' ? d.actions.sellOpns : d.actions.sellOrdinal;
-      run = () => runAction(acct, exec, { id: own.id, price: o.priceSats }, !!o.dryRun);
-    }
+      let what: string;
+      let run: () => Promise<{ res: Res; built?: BuiltTx }>;
+      let record: Omit<TokenRecord, 'outpoint' | 'createdAt'> | null = null;
+      // Price per token (or for the whole item) and how many, for the strategy's sellAboveUsd check.
+      let each: Pick<ActionRequest, 'priceUsd' | 'amount'> = {};
+      if (own.kind === 'token') {
+        const t = own.token;
+        const raw = o.amount ? toRaw(o.amount, t.dec) : t.amt;
+        if (raw === null) throw new Error(`--amount must be a positive number with at most ${t.dec} decimals`);
+        if (raw > t.amt) throw new Error(`That output holds ${fromRaw(t.amt, t.dec)} ${t.sym ?? 'tokens'}; can't list ${fromRaw(raw, t.dec)}`);
+        const keyID = cancelKeyID(t.id);
+        const { publicKey } = await acct.ctx.wallet.getPublicKey({ protocolID: P1SAT_PROTOCOL, keyID, counterparty: 'self', forSelf: true });
+        const cancel = PublicKey.fromString(publicKey).toAddress();
+        const pay = await defaultPayAddress(acct.ctx);
+        const script = buildListingScript(t.id, raw, cancel, pay, o.priceSats);
+        const back = decodeAnyListing(script);
+        if (!back?.token || back.token.id !== t.id || back.token.amount !== raw || back.priceSats !== o.priceSats) throw new Error('Listing script failed its round-trip check');
+        what = `${fromRaw(raw, t.dec)} ${t.sym ?? t.id}`;
+        const n = Number(fromRaw(raw, t.dec));
+        if (priceUsd !== undefined && n > 0) each = { priceUsd: priceUsd / n, amount: n };
+        record = { tokenId: t.id, amount: raw.toString(), priceSats: o.priceSats, keyID, ...(t.sym && { sym: t.sym }), dec: t.dec };
+        run = () => runAction(acct, d.actions.sendBsv21, { tokenId: t.id, recipients: [{ amount: raw.toString(), destination: { lockingScript: script.toHex() } }] }, !!o.dryRun);
+      } else {
+        what = own.kind === 'opns' ? `OpNS name ${op.us}` : `ordinal ${op.us}`;
+        if (priceUsd !== undefined) each = { priceUsd, amount: 1 };
+        const exec = own.kind === 'opns' ? d.actions.sellOpns : d.actions.sellOrdinal;
+        run = () => runAction(acct, exec, { id: own.id, price: o.priceSats }, !!o.dryRun);
+      }
 
-    if (o.dryRun) {
-      const { built } = await run();
-      return { ok: true, dryRun: true, built, text: `Dry run: list ${what} for ${priceText} from ${acct.name}. Built a ${built!.inputs}-input, ${built!.outputs.length}-output listing (OrdLock v2); nothing signed, nothing broadcast.` };
-    }
-    const refused = refuseSpend(d, acct.name, {
-      kind: 'list',
-      token: own.token?.id ?? (own.kind === 'opns' ? 'opns' : 'ordinal'),
-      ...(own.token?.sym && { ticker: own.token.sym }),
-      usd: 0,
-      ...each,
-    });
-    if (refused) return { ok: false, text: refused };
-    if (o.confirm && !(await o.confirm(`List ${what} for ${priceText} from ${acct.name}? Anyone can buy it at that price until you unlist it.`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
-    const { res } = await run();
-    const txid = txidFromResult(res, 'Listing');
-    await acct.sendWaiting();
-    let outpoint = `${txid}_0`;
-    if (record) {
-      const vout = res.tx ? listingVout(res.tx, record.tokenId) : 0;
-      outpoint = `${txid}_${vout}`;
-      d.records.save(acct.name, [{ ...record, outpoint, createdAt: Date.now() }, ...d.records.load(acct.name).filter((r) => !sameOutpoint(r.outpoint, outpoint))]);
-    }
-    const text = `Listed ${what} for ${priceText}: ${outpoint}`;
-    d.log(acct.name, { at: Date.now(), action: 'list', detail: text, usd: 0, txid });
-    return { ok: true, text, txid, outpoint };
+      if (o.dryRun) {
+        const { built } = await run();
+        return { ok: true, dryRun: true, built, text: `Dry run: list ${what} for ${priceText} from ${acct.name}. Built a ${built!.inputs}-input, ${built!.outputs.length}-output listing (OrdLock v2); nothing signed, nothing broadcast.` };
+      }
+      const refused = refuseSpend(d, acct.name, {
+        kind: 'list',
+        token: own.token?.id ?? (own.kind === 'opns' ? 'opns' : 'ordinal'),
+        ...(own.token?.sym && { ticker: own.token.sym }),
+        usd: 0,
+        ...each,
+      });
+      if (refused) return { ok: false, text: refused };
+      if (o.confirm && !(await o.confirm(`List ${what} for ${priceText} from ${acct.name}? Anyone can buy it at that price until you unlist it.`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
+      // The confirm prompt may have waited: STOP, the stop flag and the rate limit are read again before signing.
+      const stopped = stoppedBeforeSending(d, acct.name, 0, `list ${what}`);
+      if (stopped) return { ok: false, text: stopped };
+      const { res } = await run();
+      const txid = txidFromResult(res, 'Listing');
+      await acct.sendWaiting();
+      let outpoint = `${txid}_0`;
+      if (record) {
+        const vout = res.tx ? listingVout(res.tx, record.tokenId) : 0;
+        outpoint = `${txid}_${vout}`;
+        d.records.save(acct.name, [{ ...record, outpoint, createdAt: Date.now() }, ...d.records.load(acct.name).filter((r) => !sameOutpoint(r.outpoint, outpoint))]);
+      }
+      const text = `Listed ${what} for ${priceText}: ${outpoint}`;
+      d.log(acct.name, { at: Date.now(), action: 'list', detail: text, usd: 0, txid });
+      return { ok: true, text, txid, outpoint };
+    };
+    return o.dryRun ? await body() : await d.lock(acct.name, body);
   } finally {
     await acct.close();
   }
@@ -441,37 +467,43 @@ export async function unlist(o: UnlistOpts): Promise<SellResult> {
   if (!o.dryRun && d.stopped()) return { ok: false, text: 'Refused: all agents are stopped (bwalletx resume)' };
   const acct = await d.open(o.account);
   try {
-    const own = await findOwned(acct.ctx, op.dot);
-    const rec = d.records.load(acct.name).find((r) => sameOutpoint(r.outpoint, op.us));
-    let what: string;
-    let run: () => Promise<{ res: Res; built?: BuiltTx }>;
-    if (own?.listed) {
-      what = own.kind === 'token' ? `${fromRaw(own.token.amt, own.token.dec)} ${own.token.sym ?? own.token.id}` : `${own.kind === 'opns' ? 'OpNS name' : 'ordinal'} ${op.us}`;
-      const exec = own.kind === 'token' ? d.actions.cancelTokenListing : own.kind === 'opns' ? d.actions.cancelOpnsListing : d.actions.cancelOrdinalListing;
-      run = () => runAction(acct, exec, { id: own.id }, !!o.dryRun);
-    } else if (rec) {
-      if (!(await d.unspent(op.us))) return { ok: false, text: `${op.us} is no longer listed (sold or cancelled)` };
-      const listingTx = await d.fetchTx(op.txid);
-      what = `${rec.sym ? fromRaw(BigInt(rec.amount), rec.dec ?? 0) + ' ' + rec.sym : rec.amount + ' of ' + rec.tokenId}`;
-      run = () => runAction(acct, d.actions.cancelRecorded, { record: rec, listingTx }, !!o.dryRun);
-    } else {
-      return { ok: false, text: `${op.us} is not one of ${acct.name}'s listings (see bwalletx listings)` };
-    }
-    if (o.dryRun) {
-      const { built } = await run();
-      return { ok: true, dryRun: true, built, text: `Dry run: unlist ${what} (${op.us}) from ${acct.name}. Built the cancel (${built!.inputs} input(s), ${built!.outputs.length} output(s)); nothing signed, nothing broadcast.` };
-    }
-    // A cancel only pays the network (and overlay) fee: gated as a $0 list action (kill switch, rate limit).
-    const refused = refuseSpend(d, acct.name, { kind: 'list', token: own?.token?.id ?? rec?.tokenId ?? 'ordinal', usd: 0 });
-    if (refused) return { ok: false, text: refused };
-    if (o.confirm && !(await o.confirm(`Cancel the listing of ${what} (${op.us}) and return it to ${acct.name}?`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
-    const { res } = await run();
-    const txid = txidFromResult(res, 'Cancel');
-    await acct.sendWaiting();
-    if (rec) d.records.save(acct.name, d.records.load(acct.name).filter((r) => !sameOutpoint(r.outpoint, op.us)));
-    const text = `Unlisted ${what} (${op.us})`;
-    d.log(acct.name, { at: Date.now(), action: 'list-cancel', detail: text, usd: 0, txid });
-    return { ok: true, text, txid, outpoint: op.us };
+    // Live: one spend at a time per account (as send and buy do), so parallel calls can't all pass the cap.
+    const body = async (): Promise<SellResult> => {
+      const own = await findOwned(acct.ctx, op.dot);
+      const rec = d.records.load(acct.name).find((r) => sameOutpoint(r.outpoint, op.us));
+      let what: string;
+      let run: () => Promise<{ res: Res; built?: BuiltTx }>;
+      if (own?.listed) {
+        what = own.kind === 'token' ? `${fromRaw(own.token.amt, own.token.dec)} ${own.token.sym ?? own.token.id}` : `${own.kind === 'opns' ? 'OpNS name' : 'ordinal'} ${op.us}`;
+        const exec = own.kind === 'token' ? d.actions.cancelTokenListing : own.kind === 'opns' ? d.actions.cancelOpnsListing : d.actions.cancelOrdinalListing;
+        run = () => runAction(acct, exec, { id: own.id }, !!o.dryRun);
+      } else if (rec) {
+        if (!(await d.unspent(op.us))) return { ok: false, text: `${op.us} is no longer listed (sold or cancelled)` };
+        const listingTx = await d.fetchTx(op.txid);
+        what = `${rec.sym ? fromRaw(BigInt(rec.amount), rec.dec ?? 0) + ' ' + rec.sym : rec.amount + ' of ' + rec.tokenId}`;
+        run = () => runAction(acct, d.actions.cancelRecorded, { record: rec, listingTx }, !!o.dryRun);
+      } else {
+        return { ok: false, text: `${op.us} is not one of ${acct.name}'s listings (see bwalletx listings)` };
+      }
+      if (o.dryRun) {
+        const { built } = await run();
+        return { ok: true, dryRun: true, built, text: `Dry run: unlist ${what} (${op.us}) from ${acct.name}. Built the cancel (${built!.inputs} input(s), ${built!.outputs.length} output(s)); nothing signed, nothing broadcast.` };
+      }
+      // A cancel only pays the network (and overlay) fee: gated as a $0 list action (kill switch, rate limit).
+      const refused = refuseSpend(d, acct.name, { kind: 'list', token: own?.token?.id ?? rec?.tokenId ?? 'ordinal', usd: 0 });
+      if (refused) return { ok: false, text: refused };
+      if (o.confirm && !(await o.confirm(`Cancel the listing of ${what} (${op.us}) and return it to ${acct.name}?`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
+      const stopped = stoppedBeforeSending(d, acct.name, 0, `unlist ${what}`);
+      if (stopped) return { ok: false, text: stopped };
+      const { res } = await run();
+      const txid = txidFromResult(res, 'Cancel');
+      await acct.sendWaiting();
+      if (rec) d.records.save(acct.name, d.records.load(acct.name).filter((r) => !sameOutpoint(r.outpoint, op.us)));
+      const text = `Unlisted ${what} (${op.us})`;
+      d.log(acct.name, { at: Date.now(), action: 'list-cancel', detail: text, usd: 0, txid });
+      return { ok: true, text, txid, outpoint: op.us };
+    };
+    return o.dryRun ? await body() : await d.lock(acct.name, body);
   } finally {
     await acct.close();
   }
@@ -561,24 +593,31 @@ export async function buyListing(o: BuyListingOpts): Promise<SellResult> {
 
   const acct = await d.open(o.account);
   try {
-    const run = (dry: boolean) =>
-      l.token
-        ? runAction(acct, d.actions.buyBsv21, { tokenId: l.token.id, outpoint: op.us, amount: l.token.amount.toString(), marketplaceAddress: MARKET_FEE_ADDRESS, marketplaceRate: MARKET_FEE_RATE }, dry)
-        : runAction(acct, d.actions.buyOrdinal, { outpoint: op.us, marketplaceAddress: MARKET_FEE_ADDRESS, marketplaceRate: MARKET_FEE_RATE }, dry);
-    if (o.dryRun) {
-      const { built } = await run(true);
-      return { ok: true, dryRun: true, built, sats, outpoint: op.us, text: `Dry run: buy ${what} (OrdLock ${l.v2 ? 'v2' : 'v1'}) for ≈ ${fmtUsd(usd)}: ${breakdown}. Built the purchase (${built!.inputs} input(s), ${built!.outputs.length} output(s)); nothing signed, nothing broadcast.` };
-    }
-    const refused = refuseSpend(d, acct.name, { kind: 'buy', token: l.token?.id ?? 'ordinal', usd, ...(l.token && { amount: Number(l.token.amount) }) });
-    if (refused) return { ok: false, text: refused };
-    if (o.confirm && !(await o.confirm(`Buy ${what} for ≈ ${fmtUsd(usd)} (${breakdown}) from ${acct.name}?`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
-    if (!(await d.unspent(op.us))) return { ok: false, text: `${op.us} was just bought or cancelled` };
-    const { res } = await run(false);
-    const txid = txidFromResult(res, 'Purchase');
-    await acct.sendWaiting();
-    const text = `Bought ${what} for ≈ ${fmtUsd(usd)} (${sats} sats + network fee)`;
-    d.log(acct.name, { at: Date.now(), action: 'buy', detail: `${text} ${op.us}`, usd, txid });
-    return { ok: true, text, txid, outpoint: op.us, sats };
+    // Live: one spend at a time per account (as send and buy do), so parallel calls can't all pass the cap.
+    const body = async (): Promise<SellResult> => {
+      const run = (dry: boolean) =>
+        l.token
+          ? runAction(acct, d.actions.buyBsv21, { tokenId: l.token.id, outpoint: op.us, amount: l.token.amount.toString(), marketplaceAddress: MARKET_FEE_ADDRESS, marketplaceRate: MARKET_FEE_RATE }, dry)
+          : runAction(acct, d.actions.buyOrdinal, { outpoint: op.us, marketplaceAddress: MARKET_FEE_ADDRESS, marketplaceRate: MARKET_FEE_RATE }, dry);
+      if (o.dryRun) {
+        const { built } = await run(true);
+        return { ok: true, dryRun: true, built, sats, outpoint: op.us, text: `Dry run: buy ${what} (OrdLock ${l.v2 ? 'v2' : 'v1'}) for ≈ ${fmtUsd(usd)}: ${breakdown}. Built the purchase (${built!.inputs} input(s), ${built!.outputs.length} output(s)); nothing signed, nothing broadcast.` };
+      }
+      const refused = refuseSpend(d, acct.name, { kind: 'buy', token: l.token?.id ?? 'ordinal', usd, ...(l.token && { amount: Number(l.token.amount) }) });
+      if (refused) return { ok: false, text: refused };
+      if (o.confirm && !(await o.confirm(`Buy ${what} for ≈ ${fmtUsd(usd)} (${breakdown}) from ${acct.name}?`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
+      if (!(await d.unspent(op.us))) return { ok: false, text: `${op.us} was just bought or cancelled` };
+      // The confirm prompt may have waited: STOP, the stop flag and the cap are read again, for this purchase.
+      const stopped = stoppedBeforeSending(d, acct.name, usd, `buy ${what}`);
+      if (stopped) return { ok: false, text: stopped };
+      const { res } = await run(false);
+      const txid = txidFromResult(res, 'Purchase');
+      await acct.sendWaiting();
+      const text = `Bought ${what} for ≈ ${fmtUsd(usd)} (${sats} sats + network fee)`;
+      d.log(acct.name, { at: Date.now(), action: 'buy', detail: `${text} ${op.us}`, usd, txid });
+      return { ok: true, text, txid, outpoint: op.us, sats };
+    };
+    return o.dryRun ? await body() : await d.lock(acct.name, body);
   } finally {
     await acct.close();
   }

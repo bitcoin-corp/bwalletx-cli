@@ -31,6 +31,10 @@ type RigOpts = {
   send?: string | { throws: { reviewActionResults?: unknown; sendWithResults?: unknown } };
   gate?: ReturnType<StoreDeps['gate']>;
   stopped?: boolean;
+  /** Throws to refuse at the last check before broadcast. */
+  recheck?: (name: string, usd: number, what: string) => void;
+  /** Observes the spend lock being taken (the rig always runs the body). */
+  lock?: (name: string) => void;
 };
 
 const BODIES: Record<number, Record<string, unknown>> = {
@@ -77,6 +81,8 @@ const rig = (opts: RigOpts = {}) => {
     rate: async () => RATE,
     gate: () => opts.gate ?? { ok: true, paper: false },
     stopped: () => !!opts.stopped,
+    recheck: (name, usd, what) => opts.recheck?.(name, usd, what),
+    lock: (n, fn) => (opts.lock?.(n), fn()),
     log: (_n, e) => logs.push(e),
     now: () => NOW,
     sleep: async (ms) => void sleeps.push(ms),
@@ -201,6 +207,45 @@ describe('buy', () => {
     r = rig({ quote: quoteFor({ product: 'edition', usd: 99 }) });
     expect((await buy({ product: 'edition', maxUsd: 5 })).text).toMatch(/over maxUsd/);
     expect(r.createAction).not.toHaveBeenCalled();
+  });
+
+  test('stopped between the intent and the broadcast: the payment is released, never sent, never claimed', async () => {
+    const { StoppedBeforeSending } = await import('./gate');
+    const seen: unknown[][] = [];
+    const r = rig({
+      recheck: (...a) => {
+        seen.push(a);
+        throw new StoppedBeforeSending('Stopped before sending: Store buy theme ($1.00) was not broadcast: all agents are stopped', 'stop');
+      },
+    });
+    const out = await buy({ product: 'theme', maxUsd: 2 });
+    expect(out.ok).toBe(false);
+    expect(out.text).toMatch(/^Stopped before sending/);
+    expect(seen).toEqual([['agent1', 1, 'Store buy theme']]);
+    expect(r.abortAction).toHaveBeenCalledWith({ reference: 'bb'.repeat(32) });
+    expect(r.createAction).toHaveBeenCalledOnce(); // built, never sent
+    expect(r.calls.map((c) => c.path)).toEqual(['quote', 'buy']); // the intent only, no claim
+  });
+
+  test('the last check itself fails (not a refusal): released, logged as failed, error surfaced', async () => {
+    const r = rig({
+      recheck: () => {
+        throw new Error('disk gone');
+      },
+    });
+    await expect(buy({ product: 'theme', maxUsd: 2 })).rejects.toThrow(/disk gone/);
+    expect(r.abortAction).toHaveBeenCalledWith({ reference: 'bb'.repeat(32) });
+    expect(r.createAction).toHaveBeenCalledOnce();
+  });
+
+  test('a paid buy runs under the account spend lock; a dry run does not take it', async () => {
+    const locked: string[] = [];
+    rig({ lock: (n) => void locked.push(n) });
+    await buy({ product: 'theme', maxUsd: 2, dryRun: true });
+    expect(locked).toEqual([]);
+    rig({ lock: (n) => void locked.push(n) });
+    expect((await buy({ product: 'theme', maxUsd: 2 })).ok).toBe(true);
+    expect(locked).toEqual(['agent1']);
   });
 
   test('the intent refused (4xx): nothing was broadcast, so the unsent payment is released and not sent', async () => {

@@ -10,13 +10,14 @@ import {
   paperFill,
   spendAllowed,
   spentSince,
+  spentToday,
   type ActionRequest,
   type AgentLogEntry,
   type Loaded,
   type PaperBook,
   type RuleState,
 } from './strategy.js';
-import { allStopped, appendLog, getLoaded, getPaper, readLog, resolveAccount, setPaper, type AccountConfig } from './store.js';
+import { allStopped, appendLog, getLoaded, getLoadedStrict, getPaper, readLog, resolveAccount, setPaper, type AccountConfig } from './store.js';
 import { RATE_LIMIT_PER_HOUR } from './limits.js';
 import { effectiveAccount, liveApproved, readOwnerState } from './owner.js';
 
@@ -135,9 +136,67 @@ export const gateAction = (name: string, action: ActionRequest, extra: GateInput
   } catch {
     account = null;
   }
-  const loaded = getLoaded(name);
+  // Strict: a strategy file that is there but can't be read refuses the spend instead of reading as "no strategy".
+  const loaded = getLoadedStrict(name);
   const res = evaluateGate({ account, stopAll: allStopped(), log: readLog(name), loaded, book: getPaper(name), action, extra, now, liveApproved: liveApproved(st, name, loaded) });
   if (res.ok && res.book) setPaper(name, res.book);
   if (res.logEntry) appendLog(name, res.logEntry);
   return res;
+};
+
+/** A spend refused at the last moment, just before it would have been broadcast. Nothing was sent. */
+export class StoppedBeforeSending extends Error {
+  name = 'StoppedBeforeSending';
+  constructor(
+    message: string,
+    readonly rule: string,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * The last check before anything leaves the machine (a broadcast, a payee host, a toolbox createAction that sends).
+ * gateAction runs once at the start of a spend; between it and the broadcast the key is unlocked, a paymail
+ * resolved, a tx built and maybe a confirm prompt answered, which can take a while. This re-reads, from disk:
+ *   kill switch (STOP / owner settings) → the account's stopped flag → daily cap → approve-above → rate limit,
+ * for `usd`, the amount about to go out. Throws StoppedBeforeSending ("Stopped before sending: …") when any says
+ * no or can't be read. A stop (or state that can't be read) is logged as `stop-effective`, a limit as `refused`.
+ *
+ * `usd` is the WHOLE amount of this spend. Every caller runs this before this spend's own log entry is written
+ * (spends are logged after they are sent, and gateAction logs only refusals), so the log holds only earlier spends
+ * and nothing is counted twice.
+ */
+export const preBroadcastCheck = (name: string, usd: number, what = 'this spend', now = Date.now()): void => {
+  const refuse = (reason: string, rule: string): never => {
+    const detail = `Stopped before sending: ${what}${usd > 0 ? ` ($${usd.toFixed(2)})` : ''} was not broadcast: ${reason}`;
+    try {
+      appendLog(name, { at: now, action: rule === 'stop' ? 'stop-effective' : 'refused', detail, usd: 0, rule });
+    } catch {
+      /* the refusal stands even if the log can't be written */
+    }
+    throw new StoppedBeforeSending(detail, rule);
+  };
+  let stopAll = true;
+  let account: AccountConfig;
+  let log: AgentLogEntry[];
+  try {
+    stopAll = allStopped();
+    const st = readOwnerState();
+    const a = resolveAccount(name);
+    account = { ...a, ...effectiveAccount(a, st) };
+    log = readLog(name);
+  } catch (e) {
+    return refuse(`could not read the stop switch, the account or its log (${e instanceof Error ? e.message : String(e)})`, 'stop');
+  }
+  if (stopAll) return refuse('all agents are stopped', 'stop');
+  if (account.stopped) return refuse('this agent account is stopped', 'stop');
+  if (account.dailyCapUsd !== null) {
+    const left = account.dailyCapUsd - spentToday(log, now);
+    if (usd > left + 1e-9) return refuse(`over today's cap ($${Math.max(0, left).toFixed(2)} left of $${account.dailyCapUsd})`, 'dailyCap');
+  }
+  const limit = account.approveAboveUsd;
+  if (limit != null && usd > limit + 1e-9) return refuse(`needs owner approval: over $${limit} per action`, 'approval');
+  const rate = account.ratePerHour ?? RATE_LIMIT_PER_HOUR;
+  if (rate > 0 && rateLimited(log, now, rate)) return refuse(`rate limit: at most ${rate} spending actions per hour`, 'rateLimit');
 };
