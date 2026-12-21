@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Updated the outside packages with known problems (`ws`, `zod` and the ones behind them). Nothing else changed.
+
 ## 0.10.0
 
 Security release. Please update, above all if agents spend from your accounts or you run `serve`.
