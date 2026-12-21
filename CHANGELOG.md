@@ -1,9 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
-- **Security: `serve` is stricter about what a paired site may ask payment (BRC-29) and level-0 keys to sign.** Please
-  update if you run `serve` with the CLI's own or a shared wallet. Phone-paired `serve` was not affected.
+Security release. Please update, above all if agents spend from your accounts or you run `serve`.
+
+- **Stop means stop.** The kill switch, the account's stop flag, daily cap, approve-above and rate limit are checked
+  again right before anything is sent, in every command that spends, in `serve` and in Store purchases. If the stop
+  file, the activity log or a strategy can't be read, the spend is refused. While stopped, nothing queued goes out.
+- **`serve` is stricter about what a site may ask for.** Sites can't use the wallet's own key names, in any mode, and
+  payment (BRC-29) and level-0 keys sign less for them.
+- **Agents list for sale only under a strategy with a lowest price** (`sellAboveUsd`), and only when there is a BSV
+  price to check it against. Listings you make yourself in the terminal are unchanged.
 - **The `opns` commands and the PC name miner are no longer part of this package.** `bwalletx sync` is unchanged
   (it now lives in `src/walletSync.ts`), and `list` / `unlist` still handle OpNS names like any other ordinal. The
   publish check refuses any build that would ship name-mining code.
