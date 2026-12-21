@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Security: `serve` is stricter about what a paired site may ask payment (BRC-29) and level-0 keys to sign.** Please
+  update if you run `serve` with the CLI's own or a shared wallet. Phone-paired `serve` was not affected.
 - **The `opns` commands and the PC name miner are no longer part of this package.** `bwalletx sync` is unchanged
   (it now lives in `src/walletSync.ts`), and `list` / `unlist` still handle OpNS names like any other ordinal. The
   publish check refuses any build that would ship name-mining code.

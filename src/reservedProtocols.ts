@@ -26,6 +26,14 @@ const RESERVED_HASHES = new Set<number>(
 /** BRC-29 payment keys receive the account's money: never sign a raw hash with them for a site. */
 const BRC29 = '2:3241645161d8';
 
+/**
+ * 32 bytes of `data` counts as a raw hash, as it does in the phone and extension (bWalletX crossSiteSignGuard.ts).
+ */
+const HASH_LENGTH = 32;
+/** Fails closed: a hole, a fraction or an object with number keys could read as one thing here and sign as another. */
+const isByteArray = (d: unknown): d is number[] =>
+  Array.isArray(d) && Array.from(d as unknown[]).every((b) => typeof b === 'number' && Number.isInteger(b) && b >= 0 && b <= 255);
+
 const PROTOCOL_METHODS = new Set([
   'getPublicKey',
   'createSignature',
@@ -59,14 +67,21 @@ export const isReservedProtocol = (protocolID: unknown): boolean => {
 /** Why a site's call must be refused because of the protocol it names, or null. Fails closed on a bad protocolID. */
 export const reservedProtocolRefusal = (call: string, args: unknown): string | null => {
   if (!PROTOCOL_METHODS.has(call) || !args || typeof args !== 'object') return null;
-  const a = args as { protocolID?: unknown; hashToDirectlySign?: unknown };
+  const a = args as { protocolID?: unknown; hashToDirectlySign?: unknown; data?: unknown };
   if (a.protocolID === undefined || a.protocolID === null) return null;
   const p = asProtocol(a.protocolID);
   if (!p) return 'invalid protocolID';
   if (isReservedProtocol(p)) return `protocol "${p[1]}" is reserved for bWalletX itself`;
-  if (call === 'createSignature' && a.hashToDirectlySign !== undefined && a.hashToDirectlySign !== null) {
-    if (p[0] === 0) return 'level-0 keys are shared by every app: a site may sign a message with them, never a raw hash';
-    if (key(p) === BRC29) return 'payment (BRC-29) keys never sign a raw hash for a site';
+  if (call === 'createSignature') {
+    const level0 = p[0] === 0;
+    if (level0 || key(p) === BRC29) {
+      const refused = level0
+        ? 'level-0 keys are shared by every app: a site may sign a message with them, never a raw hash'
+        : 'payment (BRC-29) keys never sign a raw hash for a site';
+      if (a.hashToDirectlySign !== undefined && a.hashToDirectlySign !== null) return refused;
+      if (a.data !== undefined && !isByteArray(a.data)) return 'data to sign must be a plain byte array';
+      if (Array.isArray(a.data) && a.data.length === HASH_LENGTH) return `${refused} (32 bytes of data counts as a hash)`;
+    }
   }
   return null;
 };
