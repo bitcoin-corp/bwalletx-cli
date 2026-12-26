@@ -29,6 +29,7 @@ import { syncProofs, type SyncResult } from './proofs/proofSync.js';
 import { bearerOf, checkToken, comparisonCode, issueToken } from './servePairing.js';
 import { randomBytes } from 'node:crypto';
 import { reservedProtocolRefusal } from './reservedProtocols.js';
+import { labelRefusal } from './siteScope.js';
 
 /** proven_tx_reqs statuses still waiting for a merkle proof (toolbox TaskCheckForProofs / TaskCheckNoSends). */
 const UNPROVEN = ['callback', 'unmined', 'sending', 'unknown', 'unconfirmed', 'nosend'];
@@ -1210,6 +1211,11 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     if (reservedWhy) {
       say(`refused ${host} ${call}: ${reservedWhy}`);
       return send(res, 400, refusal(`bwalletx serve: ${reservedWhy}`), origin);
+    }
+    const labelWhy = labelRefusal(call, args);
+    if (labelWhy) {
+      say(`REFUSED ${host} ${call}: ${labelWhy}`);
+      return send(res, 400, refusal(`bwalletx serve: ${labelWhy}`), origin);
     }
     const hubWhy = hubProtocolRefusal(call, args, origin);
     if (hubWhy) {

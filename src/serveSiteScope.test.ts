@@ -1,0 +1,120 @@
+/**
+ * What a paired site may do with the wallet's records: only what the site made itself through serve, never the wallet's
+ * own coins, tokens, history or special labels, and nothing that changes them while stopped.
+ * A REAL toolbox wallet (SQLite in a temp dir) with mocked services, and the real localBackend; no network.
+ */
+import { afterEach, describe, expect, it } from 'vitest';
+import type { AddressInfo } from 'node:net';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import type { Server } from 'node:http';
+import { hasTokenOutputs, localBackend, serve } from './brc100';
+import { issueToken } from './servePairing';
+import { appendLog, readLog, setAllStopped, writeConfig } from './store';
+
+const require = createRequire(import.meta.url);
+const sdk = require('@bsv/sdk');
+const toolbox = require('@bsv/wallet-toolbox');
+const { PrivateKey, KeyDeriver, P2PKH, Transaction, MerklePath, Beef, Utils } = sdk;
+
+const dir = mkdtempSync(join(tmpdir(), 'bwx-scope-'));
+process.env.BWALLETX_HOME = dir;
+const addr = () => new P2PKH().lock(PrivateKey.fromRandom().toAddress()).toHex();
+const hex = (s: string) => Buffer.from(s).toString('hex');
+const push = (h: string) => (h.length / 2 < 76 ? (h.length / 2).toString(16).padStart(2, '0') : '4c' + (h.length / 2).toString(16).padStart(2, '0')) + h;
+const inscription = (body: string, type: string) => `0063036f726451${push(hex(type))}00${push(hex(body))}68${addr()}`;
+
+const services = () => ({
+  chain: 'main',
+  getChainTracker: async () => ({ isValidRootForHeight: async () => true, currentHeight: async () => 900_000 }),
+  getHeight: async () => 900_000,
+  getHeaderForHeight: async () => new Array(80).fill(0),
+  hashOutputScript: (s: string) => Utils.toHex(sdk.Hash.sha256(Utils.toArray(s, 'hex')).reverse()),
+  getStatusForTxids: async (txids: string[]) => ({ name: 'mock', status: 'success', results: txids.map((txid) => ({ txid, status: 'unknown' })) }),
+  postBeef: async (_b: unknown, txids: string[]) => [{ name: 'mock', status: 'success', txidResults: txids.map((txid) => ({ txid, status: 'success' })) }],
+  nLockTimeIsFinal: async () => true,
+  getMerklePath: async () => ({ name: 'mock', notes: [] }),
+  getRawTx: async (txid: string) => ({ txid, name: 'mock' }),
+  isUtxo: async () => true,
+  getUtxoStatus: async () => ({ name: 'mock', status: 'success', isUtxo: true, details: [] }),
+  getServicesCallHistory: () => ({}),
+});
+
+const servers: Server[] = [];
+afterEach(async () => {
+  setAllStopped(false);
+  for (const s of servers.splice(0)) await new Promise((r) => s.close(r));
+});
+
+/** A mined tx with these outputs, as AtomicBEEF. */
+const mined = (outputs: { lockingScript: unknown; satoshis: number }[]) => {
+  const t = new Transaction();
+  t.addInput({ sourceTXID: Utils.toHex(sdk.Random(32)), sourceOutputIndex: 0, unlockingScript: new sdk.Script(), sequence: 0xffffffff });
+  for (const o of outputs) t.addOutput(o);
+  const txid = t.id('hex');
+  t.merklePath = new MerklePath(800_000, [[{ offset: 0, hash: txid, txid: true }]]);
+  const b = new Beef();
+  b.mergeTransaction(t);
+  return { txid, tx: b.toBinaryAtomic(txid) as number[], beef: b.toBinary() as number[] };
+};
+
+let n = 0;
+async function setup(origins = ['a.example', 'b.example'], { mode, ...opts }: Record<string, unknown> = {}) {
+  const account = `s${++n}`;
+  writeConfig({ accounts: { [account]: { name: account, identityAddress: '1x', payAddress: '', ordAddress: '', dailyCapUsd: null, stopped: false, importedAt: 1 } }, defaultAccount: account });
+  const root = PrivateKey.fromRandom();
+  const kd = new KeyDeriver(root);
+  const storage = new toolbox.WalletStorageManager(kd.identityKey);
+  const knex = toolbox.Setup.createSQLiteKnex(join(dir, `${account}.sqlite`));
+  const active = new toolbox.StorageKnex({ chain: 'main', knex, commissionSatoshis: 0, commissionPubKeyHex: undefined, feeModel: { model: 'sat/kb', value: 100 } });
+  await active.migrate('scope', kd.identityKey);
+  await active.makeAvailable();
+  await storage.addWalletStorageProvider(active);
+  const wallet = new toolbox.Wallet({ chain: 'main', keyDeriver: kd, storage, services: services(), ...(mode ? { actionBatchMode: mode } : {}) });
+  const pre = Utils.toBase64(Utils.toArray('prefix01', 'utf8'));
+  const suf = Utils.toBase64(Utils.toArray('suffix01', 'utf8'));
+  const sender = PrivateKey.fromRandom().toPublicKey().toString();
+  const { publicKey } = await wallet.getPublicKey({ protocolID: [2, '3241645161d8'], keyID: `${pre} ${suf}`, counterparty: sender, forSelf: true });
+  const lock = new P2PKH().lock(sdk.PublicKey.fromString(publicKey).toAddress());
+  const fund = mined([0, 1, 2, 3].map(() => ({ lockingScript: lock, satoshis: 5_000_000 })));
+  const remit = { derivationPrefix: pre, derivationSuffix: suf, senderIdentityKey: sender };
+  await wallet.internalizeAction({ tx: fund.tx, outputs: [0, 1, 2, 3].map((outputIndex) => ({ outputIndex, protocol: 'wallet payment', paymentRemittance: remit })), description: 'fund the wallet', labels: ['salary'] });
+  // A token of the owner's, in the wallet's token basket.
+  const token = mined([{ lockingScript: sdk.Script.fromHex(inscription('{"p":"bsv-20","op":"transfer","id":"x_0","amt":"5"}', 'application/bsv-20')), satoshis: 1 }]);
+  await wallet.internalizeAction({ tx: token.tx, outputs: [{ outputIndex: 0, protocol: 'basket insertion', insertionRemittance: { basket: 'bsv21' } }], description: 'a token arrives' });
+  const backend = localBackend({ wallet, close: async () => undefined } as never);
+  const calls: string[] = [];
+  const server = await serve(
+    { ...backend, call: (m, a, s) => (calls.push(m), backend.call(m, a, s)) },
+    { account, origins, port: 0, arc: async () => undefined, usdPerBsv: async () => 50, maxUsdPerAction: 100, sessionBudgetUsd: 1000, ...opts },
+  );
+  servers.push(server);
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const post = async (method: string, body: unknown, site = origins[0]) => {
+    const r = await fetch(`${url}/${method}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: `https://${site}`, Authorization: `Bearer ${issueToken(site)}` }, body: JSON.stringify(body) });
+    return { status: r.status, body: (await r.json()) as Record<string, any> };
+  };
+  const balance = async () => ((await wallet.listOutputs({ basket: 'default', limit: 1000 })).outputs as { satoshis: number }[]).reduce((t, x) => t + x.satoshis, 0);
+  return { post, calls, wallet, fund, token, balance, account, remit, lock };
+}
+/** A record the site keeps in its own basket. */
+const record = (o: Record<string, unknown> = {}) => ({ description: 'save a record', labels: ['notes'], outputs: [{ lockingScript: addr(), satoshis: 1, outputDescription: 'a record', basket: 'notes', ...o }] });
+
+describe('special names', () => {
+  it("special labels can't touch held payments, and the wallet's own labels are refused", async () => {
+    const s = await setup(undefined, { mode: 'legacy' }); // the held payment is in storage, as after a restart
+    const held = await s.wallet.createAction({ description: 'held by another app', outputs: [{ lockingScript: addr(), satoshis: 1000, outputDescription: 'held payment' }], options: { noSend: true } }, 'other.app');
+    const { specOpNoSendActions, specOpFailedActions } = toolbox.sdk;
+    for (const labels of [[specOpNoSendActions, 'abort'], [specOpNoSendActions.toUpperCase()], [specOpFailedActions, 'unfail'], ['bmail stamp'], ['Admin originator x'], ['p nosend expiry']])
+      expect((await s.post('listActions', { labels })).status, labels.join()).toBe(400);
+    expect((await s.post('listOutputs', { basket: 'notes', tags: [toolbox.sdk.specOpWalletBalance] })).status).toBe(400);
+    expect((await s.post('createAction', { ...record(), labels: ['bmail paid'] })).status).toBe(400);
+    const { actions } = await s.wallet.listActions({ labels: [specOpNoSendActions] });
+    expect(actions.map((x: { txid: string }) => x.txid)).toEqual([held.txid]);
+    // Why it matters: asked by the wallet itself, the same labels really do cancel the held payment.
+    await s.wallet.listActions({ labels: [specOpNoSendActions, 'abort'] });
+    expect((await s.wallet.listActions({ labels: [specOpNoSendActions] })).totalActions).toBe(0);
+  });
+});
