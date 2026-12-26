@@ -24,6 +24,14 @@
   New command `bwalletx unconfirmed` lists payments that may or may not have gone out, looks each one up on the network
   and says what to do; `--not-sent <id>` (owner PIN) takes one off. The activity log has a line before and a line after
   each payment.
+- **Coins held by a payment that was never sent** (bwalletx was stopped half way) are listed by `bwalletx unconfirmed` too.
+  `--release <id>` (owner PIN) gives them back at once; a reservation that has run out is cleared when the wallet opens.
+- **A mint the phone never answered is not asked for again.** The next run stops and asks; look on the phone, then add
+  `--already-minted` (skip it) or `--not-minted` (mint it).
+- **Paired phones**: only an answer that proves nothing was paid gives the amount back; a plain "not enough money" does.
+- **Two processes starting right after a crash** can no longer both take the account's spend lock.
+- A strategy file that can't be read can be unloaded, and a damaged line in the activity log no longer stops spending.
+- The list of protocols the wallet keeps for itself is up to date with the app.
 - Updated the outside packages with known problems (`ws`, `zod` and the ones behind them). Nothing else changed.
 
 ## 0.10.0

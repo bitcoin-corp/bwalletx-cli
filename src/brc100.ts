@@ -22,6 +22,7 @@ import type { Wallet } from '@bsv/wallet-toolbox';
 import { assertMaySend, gateAction, preBroadcastCheck, sendsStopped, StoppedBeforeSending } from './gate.js';
 import { bsvUsd } from './market.js';
 import { appendLog, home, readLog, withSpendLock } from './store.js';
+import { walletFile } from './held.js';
 import { beginSpend, messageOf, phoneProvesNotSent, startSpend, type Spend } from './spend.js';
 import { utxos } from './wallet.js';
 import type { AgentKeys } from './keyfile.js';
@@ -145,7 +146,7 @@ export async function openWallet(account: string, keys: AgentKeys): Promise<Agen
   const identityKey = keyDeriver.identityKey;
   const storage = new WalletStorageManager(identityKey);
   const services = new Services('main');
-  const knex = Setup.createSQLiteKnex(join(dir, `${account.replace(/[^\w.-]/g, '_')}.sqlite`));
+  const knex = Setup.createSQLiteKnex(walletFile(account));
   const active = new StorageKnex({ chain: 'main', knex, commissionSatoshis: 0, commissionPubKeyHex: undefined, feeModel: { model: 'sat/kb', value: 100 } });
   await active.migrate(`bwalletx-${account}`, identityKey);
   await active.makeAvailable();
@@ -156,6 +157,8 @@ export async function openWallet(account: string, keys: AgentKeys): Promise<Agen
   // `as never`: same CJS class at runtime; TypeScript only sees the ESM typings for our require.
   const wallet = new toolbox.Wallet({ chain: 'main', keyDeriver: keyDeriver as never, storage, services, monitor });
   guardSends(wallet as unknown as Wallet, services as never, account);
+  // Coins reserved by a process that was killed: give back the ones whose reservation has ended (local records only).
+  await monitor.runTask('CleanupActionBatches').catch(() => undefined);
   return {
     wallet,
     identityKey,

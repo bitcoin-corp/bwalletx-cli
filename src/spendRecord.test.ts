@@ -9,10 +9,13 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, write
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PrivateKey } from '@bsv/sdk';
+import type { AddressInfo } from 'node:net';
+import { serve } from './brc100';
+import { issueToken } from './servePairing';
 import { newKey } from './actions';
 import { withdrawFrom } from './brc100Actions';
 import { gateAction } from './gate';
-import { beginSpend } from './spend';
+import { beginSpend, settleSpend } from './spend';
 import { spentToday } from './strategy';
 import { appendLog, readLog, setAllStopped, updateAccount, writeConfig, type AccountConfig } from './store';
 import { checkUnconfirmed, markNotSent, settleAborted } from './unconfirmed';
@@ -215,9 +218,37 @@ describe('telling "nothing sent" from "maybe sent"', () => {
 
   test('the phone: only a refusal it makes before paying, or never having been asked, is proof', () => {
     const err = (m: string, p: object = {}) => Object.assign(new Error(m), p);
-    for (const e of [err('x', { notAsked: true }), err('x', { code: 'STOPPED' }), err('x', { code: 'ERR_PERMISSION_DENIED' }), err('Refused: over the cap', { code: 'REFUSED' }), new StoppedBeforeSending('x', 'stop')]) expect(phoneProvesNotSent(e)).toBe(true);
-    for (const e of [err('No answer from your phone'), err('Send failed: timeout', { code: 'REFUSED' }), err('x', { code: 'SOMETHING_NEW' }), undefined]) expect(phoneProvesNotSent(e)).toBe(false);
+    for (const e of [err('x', { notAsked: true }), err('x', { code: 'STOPPED' }), err('x', { code: 'ERR_PERMISSION_DENIED' }), err('x', { code: 'WERR_INSUFFICIENT_FUNDS' }), err('x', { code: 'ERR_SPEND_NOT_COVERED' }), err('x', { code: 'BUDGET' }), err('Refused: over the cap', { code: 'REFUSED' }), new StoppedBeforeSending('x', 'stop')]) expect(phoneProvesNotSent(e)).toBe(true);
+    for (const e of [err('No answer from your phone'), err('Send failed: timeout', { code: 'REFUSED' }), err('x', { code: 'SOMETHING_NEW' }), err('Request timed out', { code: 'REJECTED' }), err('x', { code: 'ERR_UNCERTAIN_DELIVERY' }), undefined]) expect(phoneProvesNotSent(e)).toBe(false);
+    // A new collection is two transactions: a stop can land between them.
+    expect(phoneProvesNotSent(err('x', { code: 'STOPPED' }), true)).toBe(false);
+    expect(phoneProvesNotSent(err('x', { code: 'BUDGET' }), true)).toBe(true);
   });
+});
+
+test('serve on a paired account: a generic REJECTED still counts, a plain "not enough money" does not', async () => {
+  let code = 'REJECTED';
+  const call = async () => {
+    throw Object.assign(new Error('Request timed out'), { code });
+  };
+  const lines: string[] = [];
+  const server = await serve({ paired: true, call, close: async () => undefined } as never, { account: 't', origins: ['shop.example'], port: 0, usdPerBsv: async () => 50, maxUsdPerAction: 5, sessionBudgetUsd: 5, onEvent: (l) => lines.push(l) });
+  const pay = () =>
+    fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/createAction`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://shop.example', Authorization: `Bearer ${issueToken('shop.example')}` },
+      body: JSON.stringify({ description: 'pay the shop', outputs: [{ lockingScript: '51', satoshis: 6_000_000, outputDescription: 'the price' }] }),
+    }).then((r) => r.json() as Promise<{ message: string }>);
+  try {
+    code = 'WERR_INSUFFICIENT_FUNDS';
+    await pay();
+    expect(spent()).toBe(0);
+    code = 'REJECTED';
+    await pay();
+    expect(spent()).toBe(3);
+    expect((await pay()).message).toMatch(/budget is used/); // the session keeps it too
+  } finally {
+    server.close();
+  }
 });
 
 describe('the record itself', () => {
@@ -237,6 +268,29 @@ describe('the record itself', () => {
     expect(spent()).toBe(3);
     expect(readLog('t')).toHaveLength(1);
     expect(readLog('t')[0]!.state).toBe('sent');
+  });
+
+  test('taken off as not sent, then answered after all: it counts again, for the full amount', () => {
+    const s = beginSpend('t', { action: 'send', detail: 'Asked the phone', usd: 4 });
+    settleSpend('t', s.id!, 'not-sent');
+    expect(spent()).toBe(0);
+    s.sent({ detail: 'Sent' });
+    expect(spent()).toBe(4);
+  });
+
+  test('a damaged line that still parses is skipped, and the rest still counts', () => {
+    beginSpend('t', { action: 'send', detail: 'one', usd: 1 });
+    appendFileSync(join(dir, 'log', 't.jsonl'), 'null\n7\n"x"\n');
+    expect(spent()).toBe(1);
+    expect(gateAction('t', { kind: 'send', token: 'BSV', usd: 1, to }).ok).toBe(true);
+  });
+
+  test('a log from 0.10.0 reads the same, and one of its payments sent again counts once', () => {
+    appendLog('t', { at: Date.now(), action: 'send', detail: 'Sent $3', usd: 3, txid: TXID });
+    appendLog('t', { at: Date.now(), action: 'failed', detail: 'Send $2 failed (may have been broadcast)', usd: 2 });
+    beginSpend('t', { action: 'send', detail: 'again', usd: 3, txid: TXID }).sent();
+    expect(spent()).toBe(5);
+    expect(readLog('t')).toHaveLength(2);
   });
 
   test('half a line left by a killed process does not swallow the next one', () => {

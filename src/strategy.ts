@@ -26,6 +26,8 @@ export type AgentLogEntry = {
   txid?: string;
   /** `serve` only: the site (host) that asked for it. What a site made decides what it may read (siteScope.ts). */
   site?: string;
+  /** Mints only: which file under which title, so a mint with no answer is not asked for twice (mint.ts). */
+  ref?: string;
   /** A payment written before it was sent (spendLog.ts): its id, and where it stands. */
   spend?: string;
   state?: SpendState;

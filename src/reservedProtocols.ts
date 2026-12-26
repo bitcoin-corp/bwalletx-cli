@@ -6,7 +6,7 @@
  * paymail ownership key, which lets it re-register the account's names. The phone and extension refuse these
  * before any prompt (bWalletX src/services/reservedProtocols.ts). Serve now refuses them too, in every mode.
  *
- * The hashes are copied from bWalletX src/services/reservedProtocols.ts RESERVED_HASHES (15 Dec 2026; FNV-1a of
+ * The hashes are copied from bWalletX src/services/reservedProtocols.ts RESERVED_HASHES (26 Dec 2026; FNV-1a of
  * "level:name", names trimmed and lower-cased). Copy them again when that list changes.
  */
 
@@ -19,7 +19,7 @@ const RESERVED_HASHES = new Set<number>(
     0xed10a363, 0x7dcea8b8, 0x94347fb5, 0xeb45ebe9, 0xb9a0b206, 0xcb1fe820, 0x7ce83ef7, 0x37432cf7, 0x4bb19af2,
     0xae00f773, 0x86730eac, 0x13a25b95, 0xaf904c6c, 0x82c6d7ec, 0xa3b7765b, 0x79245a8c, 0x844bd408, 0x814485bf,
     0xae8bba8a, 0xb9ae2015, 0xbebe2a11, 0x548f9b2e, 0x747206cb, 0x4a540b64, 0xbc940b0c, 0x0ba8ec58, 0xb11bb752,
-    0xf51786d7, 0xd6ed2e24, 0xbae5c1fa,
+    0xf51786d7, 0xd6ed2e24, 0xbae5c1fa, 0xd6d05686,
   ].map((h) => h >>> 0),
 );
 

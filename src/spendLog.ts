@@ -20,15 +20,18 @@ export const isUnconfirmed = (e: AgentLogEntry) => e.state === 'pending' || e.st
 export function foldSpends(raw: AgentLogEntry[]): AgentLogEntry[] {
   const out: AgentLogEntry[] = [];
   const where = new Map<string, number>();
+  const asked = new Map<string, number>();
   for (const e of raw) {
     if (e.settle) {
       const i = where.get(e.spend ?? '');
       // What went out stays out: a later line never takes it back.
       if (i === undefined || out[i]!.state === 'sent') continue;
-      out[i] = { ...out[i]!, ...e.settle };
+      // Taken off as not sent, and then it turns out it was: it counts for what it was written down for.
+      const usd = e.settle.usd ?? (out[i]!.state === 'not-sent' ? asked.get(e.spend!)! : out[i]!.usd);
+      out[i] = { ...out[i]!, ...e.settle, usd };
       continue;
     }
-    if (e.spend) where.set(e.spend, out.length);
+    if (e.spend) where.set(e.spend, out.length), asked.set(e.spend, e.usd);
     out.push(e);
   }
   return out;

@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import type { Server } from 'node:http';
 import { hasTokenOutputs, localBackend, serve } from './brc100';
 import { withdrawFrom } from './brc100Actions';
+import { madeBy } from './siteScope';
 import { stampWith } from './stamp';
 import { spentToday } from './strategy';
 import { issueToken } from './servePairing';
@@ -229,6 +230,14 @@ describe('reading', () => {
     appendLog(s.account, { at: 1, action: 'sign', detail: `b.example: createAction "x" ${old.txid}"`, usd: 0 });
     expect((await s.post('listOutputs', { basket: 'notes' })).body.totalOutputs).toBe(1);
     expect((await s.post('listOutputs', { basket: 'notes' }, 'b.example')).body.totalOutputs).toBe(0);
+  });
+
+  it("an old log line can't make another transaction look like the site's, whatever its description says", () => {
+    const line = (detail: string) => [{ at: 1, action: 'send', usd: 0, detail }];
+    const [mine, other] = ['a1'.repeat(32), 'b2'.repeat(32)];
+    expect([...madeBy(line(`shop.example: createAction "x" ${other}: send failed (" (5 sats)`), 'shop.example')]).toEqual([]);
+    expect([...madeBy(line(`shop.example: createAction "x" ${other}" ${mine} (5 sats) (fee 2 sats)`), 'shop.example')]).toEqual([mine]);
+    expect([...madeBy(line(`shop.example: createAction ${mine}: send failed (timeout); it may be on the network`), 'shop.example')]).toEqual([mine]);
   });
 
   it('with --allow-token-transfers a site can read the token baskets it may move', async () => {

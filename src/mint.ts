@@ -14,8 +14,10 @@ import { home } from './limits.js';
 import { assertMaySend } from './gate.js';
 import { bsvUsd } from './market.js';
 import { PhoneSession, type MintInfo } from './paired.js';
-import { beginSpend, messageOf, phoneProvesNotSent } from './spend.js';
-import { readConfig, resolveAccount } from './store.js';
+import { beginSpend, messageOf, phoneProvesNotSent, settleSpend } from './spend.js';
+import { isUnconfirmed } from './spendLog.js';
+import { readConfig, readLog, resolveAccount } from './store.js';
+import type { AgentLogEntry } from './strategy.js';
 
 /** Same numbers as the app (src/mobile/mint/mint.ts, src/mobile/pair/mintScope.ts). */
 export const MAX_MINT_BYTES = 10 * 1024 * 1024;
@@ -97,7 +99,8 @@ function contentOf(it: Checked): Buffer {
 // ---- progress file (resume-safe reruns) ----
 
 export type Done = { txid: string; outpoint: string; sats: number; usd: number; at: number };
-export type Progress = { format: 'bwalletx.mint-progress/1'; collection?: string; collectionId?: string; minted: Record<string, Done> };
+/** `asked`: sent to the phone and not answered yet, by title. Written before the request, so a rerun never asks twice. */
+export type Progress = { format: 'bwalletx.mint-progress/1'; collection?: string; collectionId?: string; minted: Record<string, Done>; asked?: Record<string, { at: number; spend?: string }> };
 
 export const progressPathFor = (manifest: string) => join(dirname(resolve(manifest)), `${basename(manifest, extname(manifest))}.progress.json`);
 export function readProgress(path: string): Progress {
@@ -152,8 +155,23 @@ export type RunOpts = {
   description?: string;
   dryRun?: boolean;
   progressPath?: string;
+  /** What the owner says about earlier mints the phone never answered: they are there (skip), or not (mint). Unset: stop and ask. */
+  unanswered?: 'minted' | 'not-minted';
   out?: Out;
 };
+export const unansweredOf = (o: { alreadyMinted?: boolean; notMinted?: boolean }): RunOpts['unanswered'] => {
+  if (o.alreadyMinted && o.notMinted) throw new Error('Use --already-minted or --not-minted, not both');
+  return o.alreadyMinted ? 'minted' : o.notMinted ? 'not-minted' : undefined;
+};
+
+const refOf = (it: Checked) => sha256(Buffer.from(`${it.sha} ${it.title.trim()}`));
+/** An earlier request for this item that the phone never answered: from the progress file, else from the activity log. */
+function unansweredFor(it: Checked, progress: Progress, log: AgentLogEntry[]): { at: number; entry?: AgentLogEntry } | null {
+  const asked = progress.asked?.[it.title.trim()];
+  const entry = asked ? log.find((e) => !!e.spend && e.spend === asked.spend) : log.filter((e) => e.ref === refOf(it)).at(-1);
+  if (asked) return entry?.state === 'not-sent' ? null : { at: asked.at, ...(entry && { entry }) };
+  return entry && isUnconfirmed(entry) ? { at: entry.at, entry } : null;
+}
 
 export type Summary = { minted: (Done & { title: string })[]; skipped: string[]; totalSats: number; totalUsd: number; collectionId?: string; dryRun: boolean; estimate?: { sats: number; usd: number | null; satsPerKb: number } };
 
@@ -172,8 +190,8 @@ export async function runMint(items: Item[], o: RunOpts): Promise<Summary> {
       throw new Error(`The progress file is for collection "${progress.collection}", not "${o.collection.name}"`);
     progress.collection = o.collection.name;
   }
-  const steps = plan(checked, o.collection, progress);
-  const skipped = checked.filter((c) => progress.minted[c.title.trim()]).map((c) => c.title);
+  let steps = plan(checked, o.collection, progress);
+  let skipped = checked.filter((c) => progress.minted[c.title.trim()]).map((c) => c.title);
   const summary: Summary = { minted: [], skipped, totalSats: 0, totalUsd: 0, collectionId: progress.collectionId, dryRun: !!o.dryRun };
   if (skipped.length) out(`Skipping ${skipped.length} already minted (${o.progressPath}).`);
 
@@ -195,6 +213,30 @@ export async function runMint(items: Item[], o: RunOpts): Promise<Summary> {
   if (!steps.length) return summary;
   const account = resolveAccount(o.account);
   if (account.kind !== 'paired') throw new Error(`Minting runs on the phone: "${account.name}" must be a paired account (bwalletx login).`);
+  const save = () => void (o.progressPath && writeProgress(o.progressPath, progress));
+  const log = readLog(account.name);
+  const open = steps.flatMap((st) => {
+    const u = unansweredFor(st.item, progress, log);
+    return u ? [{ ...u, title: st.item.title.trim(), first: st.collection.kind === 'new' }] : [];
+  });
+  if (open.length && !o.unanswered)
+    throw new Error(
+      `Stopped, nothing was minted now. The phone never answered about ${open.map((u) => `"${u.title}" (asked ${new Date(u.at).toISOString()}${u.entry?.txid ? `, transaction ${u.entry.txid}` : ''})`).join(', ')}, so it may be minted already. ` +
+        'Look for it in bWalletX on the phone, then run the same command yourself in a terminal with --already-minted (it is there: skip it) or --not-minted (it is not: mint it).',
+    );
+  if (open.length && o.unanswered === 'minted') {
+    if (open.some((u) => u.first)) throw new Error('The item that creates the collection is one of these, so the collection may be there too. Give its id with --collection-id instead of --collection.');
+    for (const u of open) {
+      progress.minted[u.title] = { txid: u.entry?.txid ?? '', outpoint: '', sats: 0, usd: 0, at: u.at };
+      delete progress.asked?.[u.title];
+      if (u.entry?.spend && isUnconfirmed(u.entry)) settleSpend(account.name, u.entry.spend, 'sent', { detail: `${u.entry.detail} (the owner says it was minted)` });
+    }
+    save();
+    steps = plan(checked, o.collection, progress);
+    skipped = summary.skipped = checked.filter((c) => progress.minted[c.title.trim()]).map((c) => c.title);
+    out(`Skipping ${open.length} the phone never answered about, as you say they are minted.`);
+    if (!steps.length) return summary;
+  }
   assertMaySend('the mint', account.name);
   const s = await PhoneSession.open(account.name);
   try {
@@ -223,7 +265,15 @@ export async function runMint(items: Item[], o: RunOpts): Promise<Summary> {
         : { base64Content: contentOf(it).toString('base64') };
       assertMaySend(`"${it.title}"`, account.name); // a stop part way through a batch holds the rest
       const price = (estimateSats(it.bytes, q.satsPerKb, collection.kind === 'new').total / 1e8) * (q.bsvUsd || 0);
-      const spend = beginSpend(account.name, { action: 'mint', detail: `Minting "${it.title}" on the phone (about ${usd(price)})`, usd: price });
+      const spend = beginSpend(account.name, { action: 'mint', detail: `Minting "${it.title}" on the phone (about ${usd(price)})`, usd: price, ref: refOf(it) });
+      const title = it.title.trim();
+      try {
+        progress.asked = { ...progress.asked, [title]: { at: Date.now(), ...(spend.id && { spend: spend.id }) } };
+        save();
+      } catch (e) {
+        spend.notSent({ detail: `Mint "${it.title}": the progress file could not be written (nothing minted)` });
+        throw e;
+      }
       let r: MintResult;
       try {
         r = await s.call<MintResult>(
@@ -232,15 +282,23 @@ export async function runMint(items: Item[], o: RunOpts): Promise<Summary> {
           MINT_TIMEOUT_MS,
         );
       } catch (e) {
-        if (phoneProvesNotSent(e)) spend.notSent({ detail: `Mint "${it.title}": ${messageOf(e)} (nothing minted)` });
-        else spend.unknown({ detail: `Mint "${it.title}": ${messageOf(e)}; the phone may have minted it` });
+        // A new collection is two transactions, and the phone can refuse between them.
+        if (phoneProvesNotSent(e, collection.kind === 'new')) {
+          spend.notSent({ detail: `Mint "${it.title}": ${messageOf(e)} (nothing minted)` });
+          delete progress.asked[title];
+          save();
+        } else spend.unknown({ detail: `Mint "${it.title}": ${messageOf(e)}; the phone may have minted it` });
         throw e;
       }
-      spend.sent({ detail: `Minted "${it.title}"`, usd: r.usd, txid: r.txid });
       if (r.collectionId && collection.kind === 'new') progress.collectionId = summary.collectionId = r.collectionId;
       const done: Done = { txid: r.txid, outpoint: r.outpoint, sats: r.sats, usd: r.usd, at: Date.now() };
-      progress.minted[it.title.trim()] = done;
-      if (o.progressPath) writeProgress(o.progressPath, progress);
+      progress.minted[title] = done;
+      delete progress.asked[title];
+      try {
+        save();
+      } finally {
+        spend.sent({ detail: `Minted "${it.title}"`, usd: r.usd, txid: r.txid });
+      }
       summary.minted.push({ title: it.title, ...done });
       summary.totalSats += r.sats;
       summary.totalUsd += r.usd;

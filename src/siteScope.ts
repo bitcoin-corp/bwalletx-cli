@@ -117,7 +117,7 @@ export const isPlainOutpoint = (v: unknown): v is string => typeof v === 'string
  * A serve log line from before entries carried `site`: `<host>: <call>[ "<description>"] <txid>[ (…)…]`, or a failed
  * send's `<host>: <call> <txid>: send failed`. Matched to the end, so text inside a description can't pass for a txid.
  */
-const OLD_LINE = /^(\S+): (?:createAction|signAction)(?: ".*")? ([0-9a-f]{64})(?:(?: \(\d+ sats\))?(?: \(fee \d+ sats\))?(?: \(noSend: built, not sent\))?|: send failed \(.*)$/;
+const OLD_LINE = /^(\S+): (?:createAction|signAction)(?:(?: ".*")? ([0-9a-f]{64})(?: \(\d+ sats\))?(?: \(fee \d+ sats\))?(?: \(noSend: built, not sent\))?| ([0-9a-f]{64}): send failed \(.*)$/;
 
 /** Txids this site built, signed or added through serve on this account. */
 export function madeBy(log: AgentLogEntry[], host: string): Set<string> {
@@ -128,7 +128,7 @@ export function madeBy(log: AgentLogEntry[], host: string): Set<string> {
       continue;
     }
     const m = OLD_LINE.exec(e.detail);
-    if (m && m[1] === host) out.add(m[2]!);
+    if (m && m[1] === host) out.add((m[2] ?? m[3])!);
   }
   return out;
 }

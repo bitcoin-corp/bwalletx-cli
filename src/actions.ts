@@ -46,6 +46,7 @@ import {
   resolveAccount,
   saveKeyFile,
   setLoaded,
+  strategyFileThere,
   setPaper,
   withSpendLock,
   writeConfig,
@@ -413,10 +414,10 @@ export const strategyUnload = (account?: string, owner?: OwnerSession) => {
   if (a.kind === 'paired') throw new Error('Unload a paired account’s strategy in bWalletX (Agents › Strategy › Unload).');
   needOwnerFor(a.name, 'unloading it', owner);
   const l = getLoaded(a.name);
-  if (!l && !strategyNeedsOwner(a.name)) return false;
+  if (!l && !strategyNeedsOwner(a.name) && !strategyFileThere(a.name)) return false; // a file that can't be read is removed too
   setLoaded(a.name, null);
   dropApproval(a.name, owner);
-  appendLog(a.name, { at: Date.now(), action: 'strategy', detail: `Unloaded ${l?.strategy.name ?? 'the approved live strategy'}${owner ? ' (owner PIN)' : ''}`, usd: 0 });
+  appendLog(a.name, { at: Date.now(), action: 'strategy', detail: `Unloaded ${l?.strategy.name ?? 'the strategy'}${owner ? ' (owner PIN)' : ''}`, usd: 0 });
   return true;
 };
 

@@ -242,6 +242,13 @@ answers, the payment stays **not confirmed**: it keeps counting, because the mon
 what to check; if you are sure one was never sent, `bwalletx unconfirmed --not-sent <id>` stops counting it (owner PIN).
 Running the same transaction again counts once.
 
+It also lists coins **held** by a payment that was built and never sent. Most come back by themselves within an hour;
+`bwalletx unconfirmed --release <id>` gives them back at once (owner PIN). Don't release one while `bwalletx serve` is
+running or a site still has to send it. This covers the CLI's own wallet, not `--shared`.
+
+A **mint** the phone never answered is not asked for again: the next run stops and names it. Look for it on the phone, then
+run the same command with `--already-minted` (skip it) or `--not-minted` (mint it).
+
 ## The gate
 
 Every spending action, from the CLI, `agent run` or MCP, passes the same checks in this order:

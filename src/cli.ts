@@ -384,10 +384,12 @@ program
   .option('--title-from-filename', 'title each item from its file name')
   .option('--description <text>', 'description for every item')
   .option('--dry-run', 'print sizes and the cost estimate only; nothing is sent')
+  .option('--already-minted', 'an earlier mint got no answer and it IS on the phone: skip it')
+  .option('--not-minted', 'an earlier mint got no answer and it is NOT on the phone: mint it')
   .action(
-    run(async (files: string[], o: { account?: string; collection?: string; collectionId?: string; title?: string; titleFromFilename?: boolean; description?: string; dryRun?: boolean }) => {
+    run(async (files: string[], o: { account?: string; collection?: string; collectionId?: string; title?: string; titleFromFilename?: boolean; description?: string; dryRun?: boolean; alreadyMinted?: boolean; notMinted?: boolean }) => {
       const items = mint.itemsFor(files, o);
-      printSummary(await mint.runMint(items, { account: o.account, collection: collectionOf(o), description: o.description, dryRun: o.dryRun, out: asJson ? () => {} : console.log }));
+      printSummary(await mint.runMint(items, { account: o.account, collection: collectionOf(o), description: o.description, dryRun: o.dryRun, unanswered: mint.unansweredOf(o), out: asJson ? () => {} : console.log }));
     }),
   );
 
@@ -399,8 +401,10 @@ program
   .option('--collection-id <id>', 'add every entry to an existing collection of yours')
   .option('--description <text>', 'description for every item')
   .option('--dry-run', 'print sizes and the cost estimate only; nothing is sent')
+  .option('--already-minted', 'an earlier mint got no answer and it IS on the phone: skip it')
+  .option('--not-minted', 'an earlier mint got no answer and it is NOT on the phone: mint it')
   .action(
-    run(async (manifest: string, o: { account?: string; collection?: string; collectionId?: string; description?: string; dryRun?: boolean }) => {
+    run(async (manifest: string, o: { account?: string; collection?: string; collectionId?: string; description?: string; dryRun?: boolean; alreadyMinted?: boolean; notMinted?: boolean }) => {
       const progressPath = mint.progressPathFor(manifest);
       printSummary(
         await mint.runMint(mint.readManifest(manifest), {
@@ -408,6 +412,7 @@ program
           collection: collectionOf(o),
           description: o.description,
           dryRun: o.dryRun,
+          unanswered: mint.unansweredOf(o),
           progressPath,
           out: asJson ? () => {} : console.log,
         }),
@@ -474,16 +479,22 @@ program
 
 program
   .command('unconfirmed')
-  .description("payments that may or may not have gone out: looks each one up on the network and says what to do. They count toward the limits until that is known")
+  .description("payments that may or may not have gone out: looks each one up on the network and says what to do. They count toward the limits until that is known. Also lists coins held for a payment that was never sent")
   .option('-a, --account <name>')
   .option('--not-sent <id>', 'you are sure this one was never sent: stop counting it (owner PIN)')
+  .option('--release <id>', 'give back the coins of a payment that was built and never sent (owner PIN)')
   .action(
-    run(async (o: { account?: string; notSent?: string }) => {
+    run(async (o: { account?: string; notSent?: string; release?: string }) => {
       const u = await import('./unconfirmed.js');
       if (o.notSent) {
         const owner = await og.requireOwner(`take payment ${o.notSent} off the limits as never sent`);
         const text = await u.markNotSent(o.account, o.notSent, owner);
         return print({ id: o.notSent, text }, () => text);
+      }
+      if (o.release) {
+        const owner = await og.requireOwner(`release held payment ${o.release}`);
+        const text = await u.releaseHeld(o.account, o.release, owner);
+        return print({ id: o.release, text }, () => text);
       }
       const rows = await u.checkUnconfirmed(o.account);
       print(rows, () => rows.map((r) => `${r.id}  ${new Date(r.at).toISOString()}  ${usd(r.usd)}  ${r.detail}${r.txid ? `\n    ${r.txid}` : ''}\n    ${r.text}`).join('\n') || 'Every payment is accounted for.');

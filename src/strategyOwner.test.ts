@@ -68,4 +68,19 @@ describe('a live strategy', () => {
     expect(act.strategyUnload('t')).toBe(false);
     expect(send().ok).toBe(true);
   });
+
+  test("a paper strategy file that can't be read any more can still be unloaded", async () => {
+    await act.strategyLoad(file, 't', false, undefined, await owner());
+    writeFileSync(join(dir, 'strategies', 't.json'), '{"strategy":');
+    expect(() => send()).toThrow(/unload it/);
+    expect(act.strategyUnload('t')).toBe(true);
+    expect(send().ok).toBe(true);
+  });
+
+  test('one that was live needs the owner for that too', async () => {
+    writeFileSync(join(dir, 'strategies', 't.json'), '{"strategy":');
+    expect(() => act.strategyUnload('t')).toThrow(/owner PIN/);
+    expect(act.strategyUnload('t', await owner())).toBe(true);
+    expect(send().ok).toBe(true);
+  });
 });

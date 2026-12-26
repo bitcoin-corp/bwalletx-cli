@@ -9,8 +9,10 @@ import type { SpendPatch, SpendState } from './spendLog.js';
 import { appendLog, readLog } from './store.js';
 import type { AgentLogEntry } from './strategy.js';
 
-export type SpendEntry = Pick<AgentLogEntry, 'action' | 'detail' | 'usd' | 'txid' | 'rule' | 'site'>;
+export type SpendEntry = Pick<AgentLogEntry, 'action' | 'detail' | 'usd' | 'txid' | 'rule' | 'site' | 'ref'>;
 export type Spend = {
+  /** Its id in the log. */
+  id?: string;
   sent: (p?: SpendPatch) => void;
   /** Only when it is certain that nothing left. */
   notSent: (p?: SpendPatch) => void;
@@ -38,12 +40,12 @@ export function beginSpend(name: string, e: SpendEntry, io: Io = real): Spend {
   const prior = e.txid ? [...io.read(name)].reverse().find((x) => x.txid === e.txid && x.state !== 'not-sent' && (!!x.spend || x.usd > 0)) : undefined;
   if (prior) {
     const settle = (s: SpendState) => (p?: SpendPatch) => void (prior.spend && settleSpend(name, prior.spend, s, p, io));
-    return { sent: settle('sent'), unknown: settle('unknown'), notSent: () => undefined };
+    return { id: prior.spend, sent: settle('sent'), unknown: settle('unknown'), notSent: () => undefined };
   }
   const id = randomUUID().slice(0, 13);
   io.append(name, { at: (io.now ?? Date.now)(), ...e, spend: id, state: 'pending' });
   const settle = (s: SpendState) => (p?: SpendPatch) => settleSpend(name, id, s, p, io);
-  return { sent: settle('sent'), notSent: settle('not-sent'), unknown: settle('unknown') };
+  return { id, sent: settle('sent'), notSent: settle('not-sent'), unknown: settle('unknown') };
 }
 
 /** The last check (STOP, caps) and the record, as one step: nothing may come between this and the send. */
@@ -60,12 +62,19 @@ export const provesNotSent = (e: unknown) => e instanceof StoppedBeforeSending |
 /**
  * An error from the phone that proves it paid nothing: it was never asked, or it answered with one of the refusals it
  * makes before signing. Its plain REFUSED also covers a send that failed part way, so that one is read by its text.
+ * REJECTED is never proof: phones from before 20 Dec 2026 answer it for every failure, a payment that may have gone out
+ * included. The codes with ERR are the wallet's own, all raised before anything is built (bWalletX services/siteError.ts).
  */
 const PHONE_REFUSALS = new Set([
-  'EXPIRED', 'UNKNOWN', 'SCOPE', 'NOT_AGENT', 'NOT_OPEN', 'UNPAIRED', 'STOPPED', 'PAUSED', 'INVALID', 'NOT_OFFERED', 'RATE_LIMITED', 'TYPE', 'TOO_BIG', 'BUSY', 'NO_UPLOAD', 'INCOMPLETE', 'LOCKED', 'REJECTED',
-  'REPAIR_NEEDED', 'ERR_PERMISSION_DENIED',
+  'EXPIRED', 'UNKNOWN', 'SCOPE', 'NOT_AGENT', 'NOT_OPEN', 'UNPAIRED', 'STOPPED', 'PAUSED', 'INVALID', 'NOT_OFFERED', 'RATE_LIMITED', 'TYPE', 'TOO_BIG', 'BUSY', 'NO_UPLOAD', 'INCOMPLETE', 'LOCKED',
+  'NO_PRICE', 'LIMIT', 'BUDGET', 'REPAIR_NEEDED', 'ERR_PERMISSION_DENIED', 'WERR_INSUFFICIENT_FUNDS', 'ERR_WALLET_LOCKED', 'ERR_WALLET_LOCKED_TIMEOUT', 'ERR_WALLET_NOT_READY',
+  'ERR_SITE_BLOCKED', 'ERR_SPEND_NOT_COVERED', 'ERR_PROTOCOL_REFUSED', 'ERR_RESERVED_PROTOCOL', 'ERR_POLICY_BLOCKED', 'ERR_FUNDING_TIMEOUT', 'ERR_USER_VERIFICATION_TIMEOUT',
+  'ERR_PROMPT_NOT_SHOWN', 'ERR_PROMPT_EXPIRED', 'ERR_PROMPT_BUSY', 'ERR_PROMPT_STALE',
 ]);
-export const phoneProvesNotSent = (e: unknown) => {
+/** Refusals the phone also makes between two transactions of one request, when the first may be out already. */
+const PART_WAY = new Set(['EXPIRED', 'SCOPE', 'NOT_AGENT', 'NOT_OPEN', 'UNPAIRED', 'STOPPED', 'PAUSED', 'LOCKED']);
+export const phoneProvesNotSent = (e: unknown, twoSteps = false) => {
   const x = (e ?? {}) as { code?: unknown; notAsked?: unknown };
+  if (twoSteps && x.notAsked !== true && PART_WAY.has(String(x.code))) return false;
   return provesNotSent(e) || x.notAsked === true || PHONE_REFUSALS.has(String(x.code)) || (x.code === 'REFUSED' && !/fail/i.test(messageOf(e)));
 };
