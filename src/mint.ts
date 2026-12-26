@@ -7,7 +7,7 @@
  * item and dollar limits approved at pairing. The phone checks the budget before it signs.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { home } from './limits.js';
@@ -82,8 +82,15 @@ export function checkItem(it: Item): Checked {
   if (!it.title.trim()) throw new Error(`No title for ${it.file}`);
   if (it.title.trim().length > 100) throw new Error(`Title over 100 characters: ${it.title}`);
   const sha = sha256(readFileSync(it.file));
-  if (it.sha256 && it.sha256.toLowerCase() !== sha) throw new Error(`${basename(it.file)} doesn't match the manifest sha256`);
+  if (it.sha256 && it.sha256.toLowerCase() !== sha) throw new Error(`${basename(it.file)} doesn't match its sha256 (from the manifest, or from when it was checked)`);
   return { ...it, bytes, contentType, sha };
+}
+
+/** The checked file's bytes, read again to be sent: refused if it isn't the file that was checked any more. */
+function contentOf(it: Checked): Buffer {
+  const buf = readFileSync(it.file);
+  if (sha256(buf) !== it.sha) throw new Error(`${basename(it.file)} changed after it was checked; nothing more was sent`);
+  return buf;
 }
 
 // ---- progress file (resume-safe reruns) ----
@@ -100,7 +107,8 @@ export function readProgress(path: string): Progress {
 }
 export function writeProgress(path: string, p: Progress) {
   const tmp = `${path}.tmp`;
-  writeFileSync(tmp, JSON.stringify(p, null, 2));
+  rmSync(tmp, { force: true });
+  writeFileSync(tmp, JSON.stringify(p, null, 2), { flag: 'wx' }); // a new file: never through a link left there
   renameSync(tmp, path); // atomic: a crash never leaves half a file
 }
 
@@ -128,7 +136,7 @@ type Out = (s: string) => void;
 const usd = (n: number) => `$${n.toFixed(n < 0.01 && n > 0 ? 4 : 2)}`;
 
 async function upload(s: PhoneSession, it: Checked, out: Out): Promise<string> {
-  const parts = chunks(readFileSync(it.file));
+  const parts = chunks(contentOf(it));
   const uploadId = `up-${it.sha.slice(0, 12)}-${Date.now().toString(36)}`;
   for (let i = 0; i < parts.length; i++) {
     await s.call('mint_upload', { uploadId, index: i, total: parts.length, bytes: it.bytes, sha256: it.sha, data: parts[i] });
@@ -211,7 +219,7 @@ export async function runMint(items: Item[], o: RunOpts): Promise<Summary> {
       const big = it.bytes > UPLOAD_CHUNK_BYTES;
       const content = big
         ? { uploadId: await upload(s, it, out), bytes: it.bytes }
-        : { base64Content: readFileSync(it.file).toString('base64') };
+        : { base64Content: contentOf(it).toString('base64') };
       assertMaySend(`"${it.title}"`, account.name); // a stop part way through a batch holds the rest
       const r = await s.call<MintResult>(
         'mint',
@@ -311,12 +319,38 @@ export function resolveMintFile(file: string, dirReal: string): string {
   const rel = relative(dirReal, r);
   if (rel.split(sep).some((x) => x.startsWith('.'))) throw new Error(`Refused: ${file} is a dotfile or inside a hidden folder`);
   if (sensitive(r)) throw new Error(`Refused: ${file} is in a private folder`);
-  if (!lstatSync(r).isFile()) throw new Error(`Refused: ${file} is not a regular file`);
+  const st = lstatSync(r);
+  if (!st.isFile()) throw new Error(`Refused: ${file} is not a regular file`);
+  // A second hard link is the same file under another name, maybe a private one: only a file of its own is minted.
+  if (st.nlink > 1) throw new Error(`Refused: ${file} is a hard link shared with another file name. Copy it into the folder to mint it.`);
   return r;
 }
 
-/** Apply resolveMintFile to every item. */
-export const confineItems = (items: Item[], dirReal: string): Item[] => items.map((it) => ({ ...it, file: resolveMintFile(it.file, dirReal) }));
+/** The SHA-256 of the very file resolveMintFile accepted: opened once, without following a link, and still at that path. */
+function hashConfined(r: string, file: string): string {
+  const fd = openSync(r, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    const at = lstatSync(r);
+    if (!st.isFile() || st.nlink > 1 || st.ino !== at.ino || st.dev !== at.dev || real(r) !== r) throw new Error(`Refused: ${file} changed while it was being checked`);
+    if (st.size > MAX_MINT_BYTES) throw new Error(`${basename(r)} is ${(st.size / 1048576).toFixed(1)} MB; the mint limit is 10 MB`);
+    return sha256(readFileSync(fd));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Apply resolveMintFile to every item and pin each to the hash of what was checked. Every later read compares against it
+ * (checkItem, contentOf), so a file swapped in afterwards is refused, never sent.
+ */
+export const confineItems = (items: Item[], dirReal: string): Item[] =>
+  items.map((it) => {
+    const file = resolveMintFile(it.file, dirReal);
+    const sha = hashConfined(file, it.file);
+    if (it.sha256 && it.sha256.toLowerCase() !== sha) throw new Error(`${basename(file)} doesn't match the manifest sha256`);
+    return { ...it, file, sha256: sha };
+  });
 
 /**
  * Over MCP, more than MCP_MINT_CONFIRM_BYTES needs a dryRun of the same files first (this MCP session, 15 minutes)
@@ -324,7 +358,7 @@ export const confineItems = (items: Item[], dirReal: string): Item[] => items.ma
  */
 export function mintSizeGate(items: Item[], o: { dryRun?: boolean; confirm?: boolean }, seen: Map<string, number>, now = Date.now()): string | null {
   const bytes = items.reduce((s, it) => s + statSync(it.file).size, 0);
-  const key = items.map((it) => `${it.file}:${sha256(readFileSync(it.file))}`).sort().join('|');
+  const key = items.map((it) => `${it.file}:${it.sha256 ?? sha256(readFileSync(it.file))}`).sort().join('|');
   if (o.dryRun) {
     seen.set(key, now);
     return null;
