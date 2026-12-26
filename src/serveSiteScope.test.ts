@@ -118,3 +118,127 @@ describe('special names', () => {
     expect((await s.wallet.listActions({ labels: [specOpNoSendActions] })).totalActions).toBe(0);
   });
 });
+
+describe('changing what the wallet holds', () => {
+  it("a site can't make the wallet forget its own coins or tokens", async () => {
+    const s = await setup();
+    const before = await s.balance();
+    const r = await s.post('relinquishOutput', { basket: 'default', output: `${s.fund.txid}.0` });
+    expect(r.status, JSON.stringify(r.body)).toBe(400);
+    expect((await s.post('relinquishOutput', { basket: 'bsv21', output: `${s.token.txid}.0` })).status).toBe(400);
+    expect(await s.balance()).toBe(before);
+    expect((await s.wallet.listOutputs({ basket: 'bsv21' })).totalOutputs).toBe(1);
+  });
+
+  it('a site can remove what it made itself, but not what another site made', async () => {
+    const s = await setup();
+    const a = await s.post('createAction', record());
+    expect(a.status, JSON.stringify(a.body)).toBe(200);
+    const out = { basket: 'notes', output: `${a.body.txid}.${(await s.wallet.listOutputs({ basket: 'notes' })).outputs[0].outpoint.split('.')[1]}` };
+    expect((await s.post('relinquishOutput', out, 'b.example')).status).toBe(400);
+    expect((await s.post('relinquishOutput', out)).status).toBe(200);
+  });
+
+  it('nothing is added or removed while stopped', async () => {
+    const s = await setup();
+    const a = await s.post('createAction', record());
+    const pay = mined([{ lockingScript: s.lock, satoshis: 700 }]);
+    setAllStopped(true);
+    s.calls.length = 0;
+    const r = await s.post('internalizeAction', { tx: pay.tx, outputs: [{ outputIndex: 0, protocol: 'wallet payment', paymentRemittance: s.remit }], description: 'a payment in' });
+    expect(r.status).toBe(400);
+    expect(String(r.body.message)).toMatch(/stopped/);
+    expect((await s.post('relinquishOutput', { basket: 'notes', output: `${a.body.txid}.0` })).body.message).toMatch(/stopped/);
+    expect(s.calls).toEqual([]);
+  });
+
+  it("a payment in is taken; an output can't be filed under the wallet's own names", async () => {
+    const s = await setup();
+    const before = await s.balance();
+    const pay = mined([{ lockingScript: s.lock, satoshis: 700 }]);
+    const r = await s.post('internalizeAction', { tx: pay.tx, outputs: [{ outputIndex: 0, protocol: 'wallet payment', paymentRemittance: s.remit }], description: 'a payment in' });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(await s.balance()).toBe(before + 700);
+    const other = mined([{ lockingScript: s.lock, satoshis: 1 }]);
+    for (const basket of ['lock', 'Admin things', 'bsv21']) {
+      const x = await s.post('internalizeAction', { tx: other.tx, outputs: [{ outputIndex: 0, protocol: 'basket insertion', insertionRemittance: { basket } }], description: 'file it' });
+      expect(x.status, basket).toBe(400);
+    }
+  });
+
+  it("a site can't push out another app's held payment by handing it back in", async () => {
+    const s = await setup();
+    const held = await s.wallet.createAction({ description: 'held by another app', outputs: [{ lockingScript: addr(), satoshis: 1000, outputDescription: 'held payment', basket: 'other' }], options: { noSend: true, randomizeOutputs: false } }, 'other.app');
+    const r = await s.post('internalizeAction', { tx: held.tx, outputs: [{ outputIndex: 0, protocol: 'basket insertion', insertionRemittance: { basket: 'other' } }], description: 'hand it back' });
+    expect(r.status, JSON.stringify(r.body)).toBe(400);
+  });
+});
+
+it("handing another site's transaction back in doesn't make it the site's", async () => {
+  const s = await setup();
+  const a = await s.post('createAction', record());
+  const x = (await s.wallet.listOutputs({ basket: 'notes', include: 'entire transactions' })) as { outputs: { outpoint: string }[]; BEEF: number[] };
+  const vout = Number(x.outputs[0]!.outpoint.split('.')[1]);
+  const tx = Beef.fromBinary(x.BEEF).toBinaryAtomic(a.body.txid);
+  await s.post('internalizeAction', { tx, outputs: [{ outputIndex: vout, protocol: 'basket insertion', insertionRemittance: { basket: 'notes' } }], description: 'hand it back' }, 'b.example');
+  expect((await s.post('listOutputs', { basket: 'notes' }, 'b.example')).body.totalOutputs).toBe(0);
+  expect((await s.post('relinquishOutput', { basket: 'notes', output: x.outputs[0]!.outpoint }, 'b.example')).status).toBe(400);
+});
+
+describe('reading', () => {
+  it('coins and tokens of the wallet are not listed for a site', async () => {
+    const s = await setup();
+    for (const basket of ['default', 'bsv21', '1sat', ' Default ']) expect((await s.post('listOutputs', { basket, include: 'locking scripts' })).status, basket).toBe(400);
+    const { specOpInvalidChange, specOpSetWalletChangeParams, specOpWalletBalance } = toolbox.sdk;
+    for (const basket of [specOpInvalidChange, specOpSetWalletChangeParams, specOpWalletBalance]) expect((await s.post('listOutputs', { basket, tags: ['release', 'all'] })).status).toBe(400);
+  });
+
+  it("a site lists only its own records and actions, and never another site's, whatever the shared name", async () => {
+    const s = await setup();
+    const a = await s.post('createAction', record());
+    const a2 = await s.post('createAction', record());
+    const b = await s.post('createAction', record(), 'b.example');
+    expect([a.status, a2.status, b.status]).toEqual([200, 200, 200]);
+    const la = await s.post('listOutputs', { basket: 'notes', include: 'entire transactions' });
+    expect(la.status, JSON.stringify(la.body)).toBe(200);
+    expect(la.body.totalOutputs).toBe(2);
+    expect(la.body.outputs.map((o: { outpoint: string }) => o.outpoint.split('.')[0]).sort()).toEqual([a.body.txid, a2.body.txid].sort());
+    const beef = Beef.fromBinary(la.body.BEEF);
+    expect(beef.findTxid(a.body.txid)).toBeTruthy();
+    expect(beef.findTxid(b.body.txid)).toBeFalsy();
+    const page = await s.post('listOutputs', { basket: 'notes', limit: 1, offset: 1 });
+    expect(page.body.outputs).toHaveLength(1);
+    expect(page.body.totalOutputs).toBe(2);
+    const acts = await s.post('listActions', { labels: ['notes'] });
+    expect(acts.body.actions.map((x: { txid: string }) => x.txid).sort()).toEqual([a.body.txid, a2.body.txid].sort());
+    // The owner's own history, by its label or by none.
+    expect((await s.post('listActions', { labels: ['salary'] })).body).toMatchObject({ totalActions: 0, actions: [] });
+    const all = await s.post('listActions', { labels: [] });
+    expect(JSON.stringify(all.body)).not.toContain(s.fund.txid);
+  });
+
+  it('records a site made before an update are still its own (read from the activity log)', async () => {
+    const s = await setup();
+    const old = await s.wallet.createAction(record(), 'a.example');
+    appendLog(s.account, { at: 1, action: 'send', detail: `a.example: createAction "save a record" ${old.txid} (1 sats) (fee 20 sats)`, usd: 0 });
+    // A description can't pass for a log entry of the site's.
+    appendLog(s.account, { at: 1, action: 'sign', detail: `b.example: createAction "x" ${old.txid}"`, usd: 0 });
+    expect((await s.post('listOutputs', { basket: 'notes' })).body.totalOutputs).toBe(1);
+    expect((await s.post('listOutputs', { basket: 'notes' }, 'b.example')).body.totalOutputs).toBe(0);
+  });
+
+  it('with --allow-token-transfers a site can read the token baskets it may move', async () => {
+    const s = await setup(['a.example'], { allowTokenTransfers: true });
+    expect((await s.post('listOutputs', { basket: 'bsv21' })).body.totalOutputs).toBe(1);
+    expect((await s.post('listOutputs', { basket: 'default' })).status).toBe(400);
+  });
+});
+
+it('what a site adds is logged with its txid, so it can find it again', async () => {
+  const s = await setup();
+  const mail = mined([{ lockingScript: s.lock, satoshis: 1 }]);
+  const r = await s.post('internalizeAction', { tx: mail.tx, outputs: [{ outputIndex: 0, protocol: 'basket insertion', insertionRemittance: { basket: 'inbox' } }], description: 'keep this one' });
+  expect(r.status, JSON.stringify(r.body)).toBe(200);
+  expect(readLog(s.account).at(-1)).toMatchObject({ action: 'brc100-internalizeAction', site: 'a.example', txid: mail.txid });
+  expect((await s.post('listOutputs', { basket: 'inbox' })).body.totalOutputs).toBe(1);
+});

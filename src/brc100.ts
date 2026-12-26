@@ -21,7 +21,7 @@ import type { CreateActionArgs, WalletInterface } from '@bsv/sdk';
 import type { Wallet } from '@bsv/wallet-toolbox';
 import { assertMaySend, gateAction, preBroadcastCheck, sendsStopped, StoppedBeforeSending } from './gate.js';
 import { bsvUsd } from './market.js';
-import { appendLog, home, withSpendLock } from './store.js';
+import { appendLog, home, readLog, withSpendLock } from './store.js';
 import { utxos } from './wallet.js';
 import type { AgentKeys } from './keyfile.js';
 import { repairStaleProofs, type RepairResult } from './proofs/proofRepair.js';
@@ -29,7 +29,7 @@ import { syncProofs, type SyncResult } from './proofs/proofSync.js';
 import { bearerOf, checkToken, comparisonCode, issueToken } from './servePairing.js';
 import { randomBytes } from 'node:crypto';
 import { reservedProtocolRefusal } from './reservedProtocols.js';
-import { labelRefusal } from './siteScope.js';
+import { basketRefusal, isTokenBasket, labelRefusal, listForSite, madeBy } from './siteScope.js';
 
 /** proven_tx_reqs statuses still waiting for a merkle proof (toolbox TaskCheckForProofs / TaskCheckNoSends). */
 const UNPROVEN = ['callback', 'unmined', 'sending', 'unknown', 'unconfirmed', 'nosend'];
@@ -522,6 +522,10 @@ export type ServeWallet = {
    * check an abort: a client-side batch abort can say aborted:true for a batch storage already committed (13 Nov 2026).
    */
   txStatus?: (txid: string) => Promise<string | null>;
+  /** Txids of the payments the wallet is holding (built noSend, not sent), whoever built them. */
+  heldTxids?: () => Promise<Set<string>>;
+  /** Does the wallet already have outputs of this tx on record? */
+  knows?: (txid: string) => Promise<boolean>;
   close: () => Promise<void>;
 };
 
@@ -535,6 +539,11 @@ export const localBackend = (w: AgentWallet): ServeWallet => {
       return new Set(r.outputs.map((o) => o.outpoint));
     },
     txStatus: storageTxStatus(w.wallet),
+    heldTxids: async () => {
+      const r = await w.wallet.listActions({ labels: [toolbox.sdk.specOpNoSendActions], limit: 10_000 }, 'bwalletx-cli');
+      return new Set(r.actions.map((a) => a.txid));
+    },
+    knows: async (txid) => (await w.wallet.storage.findOutputs({ partial: { txid }, noScript: true })).length > 0,
     close: () => w.close(),
   };
 };
@@ -842,6 +851,25 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       return undefined;
     }
   };
+  /**
+   * Local mode, internalizeAction: the txid to log as added by this site (none if the wallet
+   * had it already: handing a tx back in doesn't make it the site's), or why it is refused. Taking a tx in can also send it (and what it
+   * is built on), so a tx the wallet is holding for another app or for the owner is never taken in for a site.
+   */
+  const incoming = async (args: Record<string, unknown>, host: string): Promise<{ txid?: string } | { refused: string }> => {
+    let beef: InstanceType<typeof Beef>;
+    try {
+      beef = Beef.fromBinary(args.tx as number[]);
+    } catch {
+      return { refused: 'the transaction could not be read' };
+    }
+    const txid = beef.atomicTxid;
+    if (!txid) return { refused: 'the transaction could not be read' };
+    const held = w.heldTxids ? await w.heldTxids() : new Set<string>();
+    if (beef.txs.some((t) => held.has(t.txid) && owners.get(t.txid) !== host)) return { refused: 'it contains a payment this wallet is holding, which this site did not build' };
+    return w.knows && (await w.knows(txid)) ? {} : { txid };
+  };
+
   /** After the CLI's own wallet acted: relay only what the wallet itself sent or queued, never a noSend build. */
   const relay = (out: ActionResult, noSend: boolean, full: number[] | undefined) => {
     const ids = txidsToRelay({ ...out, tx: full }, { noSend });
@@ -1065,7 +1093,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
         sendWithResults: err?.sendWithResults,
       });
     }
-    appendLog(o.account, { at: Date.now(), action: c.logAs, detail: `${c.host}: ${c.call} ${c.txid}: send failed (${why}); it may be on the network`, usd: c.logUsd });
+    appendLog(o.account, { at: Date.now(), action: c.logAs, detail: `${c.host}: ${c.call} ${c.txid}: send failed (${why}); it may be on the network`, usd: c.logUsd, site: c.host, txid: c.txid });
     say(`${c.host} ${c.call}: sending ${c.txid} failed (${why}); the wallet still has it`);
     return Object.assign(
       new Error(`sending payment ${c.txid} failed (${why}), but the wallet may have shared it already: check ${c.txid} before paying again (retry with sendWith, or abortAction if it never went out)`),
@@ -1237,6 +1265,28 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
         return send(res, 400, refusal(`bWalletX agent refused: ${why}`), origin);
       }
     }
+    let addedTxid: string | undefined;
+    if (call === 'internalizeAction' || call === 'relinquishOutput') {
+      // Not spends, so the caps never see them, but both change what the wallet holds (and taking a tx in can send it).
+      const stopped = sendsStopped(o.account);
+      if (stopped) {
+        say(`REFUSED ${host} ${call}: ${stopped}`);
+        return send(res, 400, refusal(`bWalletX agent refused: ${stopped} (bwalletx resume)`), origin);
+      }
+    }
+    if (!w.paired) {
+      let why = basketRefusal(call, args, { tokens: !!o.allowTokenTransfers });
+      if (!why && call === 'relinquishOutput' && !madeBy(readLog(o.account), host).has(String(args.output).split('.')[0]!)) why = 'a site can only remove an output it made itself through this wallet';
+      if (!why && call === 'internalizeAction') {
+        const r = await incoming(args, host);
+        if ('refused' in r) why = r.refused;
+        else addedTxid = r.txid;
+      }
+      if (why) {
+        say(`REFUSED ${host} ${call}: ${why}`);
+        return send(res, 400, refusal(`bWalletX agent refused: ${why}`), origin);
+      }
+    }
     if (isAuthProtocolCall(call, args) && !singleSite) {
       say(`refused ${host} ${call}: login signatures need serve to allow exactly one site`);
       return send(res, 400, refusal('bwalletx serve: login (BRC-103) signatures are only made when one site is allowed; restart with a single --origin'), origin);
@@ -1310,6 +1360,9 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
         logUsd = d.logUsd;
         // The phone broadcasts what it signs; only the CLI's own wallet needs the ARC nudge (never a noSend build).
         relay(d.out, d.noSend, d.full);
+      } else if (!w.paired && (call === 'listActions' || (call === 'listOutputs' && !isTokenBasket(args.basket)))) {
+        // A token basket gets this far only with --allow-token-transfers, and then it is listed whole.
+        out = await listForSite(call, args, madeBy(readLog(o.account), host), (a) => w.call(call, a, host));
       } else {
         out = await w.call(call, args, host);
       }
@@ -1320,6 +1373,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       if (LOGGED.has(call)) {
         const a = args as { description?: string };
         const r = out as { txid?: string };
+        const txid = call === 'internalizeAction' ? addedTxid : r?.txid;
         const spent = sats + fee;
         const usd = logUsd ?? (spent ? (spent / 1e8) * (await price().catch(() => 0)) : 0);
         const tag = noSend && r?.txid ? ' (noSend: built, not sent)' : '';
@@ -1329,6 +1383,8 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
           action: logAs ?? (call === 'createAction' ? (sats ? 'send' : 'sign') : `brc100-${call}`),
           detail: `${host}: ${call}${a.description ? ` "${a.description}"` : ''}${r?.txid ? ` ${r.txid}` : ''}${sats ? ` (${sats} sats)` : ''}${fee ? ` (fee ${fee} sats)` : ''}${tag}`,
           usd,
+          site: host,
+          ...(txid && { txid }),
         });
         say(`${host} ${call}${a.description ? `: ${a.description}` : ''}${r?.txid ? ` → ${r.txid}` : ''}${tag}`);
       }

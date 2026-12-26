@@ -23,6 +23,8 @@ export type AgentLogEntry = {
   /** Dollars spent by this action (0 for non-spending actions). */
   usd: number;
   txid?: string;
+  /** `serve` only: the site (host) that asked for it. What a site made decides what it may read (siteScope.ts). */
+  site?: string;
   /** Which strategy rule caused it, once strategies exist (§3). */
   rule?: string;
 };
