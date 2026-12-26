@@ -78,7 +78,7 @@ bwalletx listings -a trader                       # your open listings, price an
 bwalletx buy-listing <outpoint> -a trader         # buy one listing (ordinal or BSV-21) by outpoint
 bwalletx strategy load ./accumulator.json --account trader          # paper ($100 pretend book)
 bwalletx strategy load ./accumulator.json --account trader --live   # real money (owner PIN)
-bwalletx strategy show | unload
+bwalletx strategy show | unload                    # unloading a live one: owner PIN
 bwalletx agent run trader --interval 300          # rule-driven loop; Ctrl-C to stop
 bwalletx log --account trader                     # ~/.bwalletx/log/trader.jsonl
 bwalletx stop                                     # kill switch: refuse all spending (no PIN)
@@ -151,6 +151,11 @@ find it the same way they find BSV Desktop. Built on `@bsv/wallet-toolbox`; keys
   BRC-103 login signatures (used by authenticated fetch) carry no site name, so they are made only when one site
   is allowed and only for a server identity key you list with `--login-key <key>`; a refusal prints the key asked for.
   Plain `http://` sites are refused unless they are on this machine.
+- **A site's own records only**: `listOutputs` and `listActions` return what the site made itself through serve on this
+  account (read from the activity log), and `relinquishOutput` takes only those. The wallet's own baskets (its coins,
+  tokens, locks, names) and labels are refused; `--allow-token-transfers` opens the token baskets for reading.
+  Nothing is added (`internalizeAction`) or removed while stopped.
+- **Protocols of our own sites** (private records and messages, `src/pinnedProtocols.ts`) are refused to other sites.
 - **Log**: every spend and signature lands in the activity log with the site and txid.
 - **noSend is respected**: serve also hands what the wallet sends to ARC, but only the txids the wallet itself
   sent or queued. A `createAction`/`signAction` with `options.noSend` is returned signed and is not broadcast;
@@ -167,7 +172,7 @@ find it the same way they find BSV Desktop. Built on `@bsv/wallet-toolbox`; keys
   `--budget-usd` (default $5).
 - **Tokens**: the caps value satoshis only, and a BSV-21 token output is 1 sat however much the token is
   worth. So a `createAction` with a BSV-20/21 inscribed output, or one that names the wallet's own outputs
-  as inputs, is refused unless serve runs with `--allow-token-transfers`.
+  (coins, tokens or collectibles, in any basket) as inputs, is refused unless serve runs with `--allow-token-transfers`.
 - Paired accounts can't serve: their keys stay on the phone.
 
 ## Default limits
@@ -182,8 +187,8 @@ find it the same way they find BSV Desktop. Built on `@bsv/wallet-toolbox`; keys
 
 ## Owner PIN
 
-Raising or clearing a cap, a rate limit or the approval threshold, `resume`, `strategy load --live`, `key import` /
-`key new`, `login` / `pair`, `brc100 migrate` and starting `serve` all **loosen** safety settings. Since 0.6.0
+Raising or clearing a cap, a rate limit or the approval threshold, `resume`, `strategy load --live`, unloading or
+replacing a live strategy, changing the key records are sealed to (`record on`), `key import` / `key new`, `login` / `pair`, `brc100 migrate` and starting `serve` all **loosen** safety settings. Since 0.6.0
 each of them needs:
 
 1. a person at an **interactive terminal** (stdin and stdout are a TTY; piped input is refused and `BWALLETX_YES`
@@ -230,9 +235,11 @@ the key itself and skip bwalletx entirely. So for real money:
 
 Every spending action, from the CLI, `agent run` or MCP, passes the same checks in this order:
 
-1. **Kill switch** (`bwalletx stop`, file `~/.bwalletx/STOP`, or owner settings that don't verify) or the account is stopped
+1. **Kill switch** (`bwalletx stop`, file `~/.bwalletx/STOP`, or owner settings that don't verify) or the account is stopped. Checked again
+   at the last step of everything that sends, `repair`, `brc100 fund` and phone mints included
 2. **Daily cap** for the account (the tighter of the signed and configured value)
-3. **Live strategy approved**: a live strategy file must be the one signed with the owner PIN
+3. **Live strategy approved**: a live strategy file must be the one signed with the owner PIN, and once one
+   is signed, spending without it is refused until the owner unloads it
 4. **Approve-above**: single spends over the threshold are refused until the owner approves them
 5. **Rate limit**: at most 30 spending actions per hour per account (paper and failed attempts count)
 6. **Strategy rules** (`bwalletx.strategy/1`; same `parseStrategy` / `checkRules` / `paperFill` as the app)
@@ -440,7 +447,7 @@ accounts need `BWALLETX_PASSPHRASE` in the MCP env, paired accounts sign on the 
 | `brc100_addresses` | pay address + app receive addresses (key-file accounts only) |
 | `brc100_fund` | move the account's own pay/receive BSV into its own BRC-100 wallet (no money leaves; logged; refused while stopped) |
 | `brc100_withdraw` | send `usd` (or `"all"`) from the BRC-100 wallet to an address (gated like `send`; paper refuses; logged; ARC relay) |
-| `mint`, `mint_manifest` | mint files / a manifest as NFTs on a paired phone (the phone signs within its pairing's mint limits; refused while stopped; `dryRun` estimates only). Only files inside the **mint folder** (`~/.bwalletx/mint-inbox`, or `bwalletx mcp --mint-dir <dir>`); paths are relative to it; anything outside it after following symlinks, dotfiles and hidden folders are refused; over 1 MB needs a `dryRun` of the same files first or `confirm: true` |
+| `mint`, `mint_manifest` | mint files / a manifest as NFTs on a paired phone (the phone signs within its pairing's mint limits; refused while stopped; `dryRun` estimates only). Only files inside the **mint folder** (`~/.bwalletx/mint-inbox`, or `bwalletx mcp --mint-dir <dir>`); paths are relative to it; anything outside it after following symlinks, hard links, dotfiles and hidden folders are refused; over 1 MB needs a `dryRun` of the same files first or `confirm: true` |
 | `pairing_status` | whether an account is paired and how (agent or brc100 main wallet), scopes, expiry, limits; never secrets |
 | `serve_status` | whether something listens on the `serve` port (3321) |
 

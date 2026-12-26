@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Stop holds everything that can send.** `repair`, `brc100 fund`, mints on a paired phone and an account's own stop
+  flag are covered too: one check sits at the last step of every sending path. While stopped, `repair` still tidies the
+  wallet's records but leaves queued payments queued.
+- **`serve`: a site works with its own records only.** `listOutputs` and `listActions` return what that site made itself
+  through serve; it can remove only its own outputs; the wallet's own baskets and labels are refused, and so is adding
+  or removing anything while stopped. With `--allow-token-transfers` a site can still read the token baskets.
+- **`serve`: tokens and collectibles count in every basket.** A site can't name one as an input without
+  `--allow-token-transfers`, and with it their value in sats counts toward the caps.
+- **`serve`: protocols that belong to one bWalletX site are refused to the others**, as in the app.
+- **Store purchases** need a BSV price of our own to check the quote with, and a payment that was sent counts toward the
+  daily cap even if the Store refuses the claim.
+- **A live strategy is unloaded or replaced only with the owner PIN.** If its file is missing, spending is refused until
+  the owner loads or unloads it. If you unloaded a live strategy with an earlier version, run
+  `bwalletx strategy unload` once.
+- **`record on`**: changing whose key records are sealed to needs the owner PIN.
+- **MCP mints** refuse hard links and send only the file that was checked.
+- **Paymail**: only https hosts on public addresses are contacted.
 - Updated the outside packages with known problems (`ws`, `zod` and the ones behind them). Nothing else changed.
 
 ## 0.10.0
