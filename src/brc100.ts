@@ -29,7 +29,7 @@ import { syncProofs, type SyncResult } from './proofs/proofSync.js';
 import { bearerOf, checkToken, comparisonCode, issueToken } from './servePairing.js';
 import { randomBytes } from 'node:crypto';
 import { reservedProtocolRefusal } from './reservedProtocols.js';
-import { basketRefusal, isTokenBasket, labelRefusal, listForSite, madeBy } from './siteScope.js';
+import { basketRefusal, isPlainOutpoint, isTokenBasket, isTokenScript, labelRefusal, listForSite, madeBy, walletCoins, type Held } from './siteScope.js';
 
 /** proven_tx_reqs statuses still waiting for a merkle proof (toolbox TaskCheckForProofs / TaskCheckNoSends). */
 const UNPROVEN = ['callback', 'unmined', 'sending', 'unknown', 'unconfirmed', 'nosend'];
@@ -517,6 +517,8 @@ export type ServeWallet = {
   call: (method: string, args: unknown, site: string) => Promise<unknown>;
   /** Outpoints ("txid.vout") the wallet itself holds as spendable BSV; inputs naming them are the account's money. */
   owned?: () => Promise<Set<string>>;
+  /** Which of these outpoints the wallet has on record in a basket of its storage, whatever the basket. */
+  holding?: (outpoints: string[]) => Promise<Held[]>;
   /**
    * The wallet STORAGE's record of a tx (its proven_tx_reqs status), or null when storage has none. serve uses it to
    * check an abort: a client-side batch abort can say aborted:true for a batch storage already committed (13 Nov 2026).
@@ -537,6 +539,20 @@ export const localBackend = (w: AgentWallet): ServeWallet => {
     owned: async () => {
       const r = await w.wallet.listOutputs({ basket: 'default', limit: 10_000 }, 'bwalletx-cli');
       return new Set(r.outputs.map((o) => o.outpoint));
+    },
+    holding: async (outpoints) => {
+      const out: Held[] = [];
+      let names: Map<number, string> | undefined;
+      for (const outpoint of outpoints) {
+        const [txid, vout] = outpoint.split('.');
+        for (const o of await w.wallet.storage.findOutputs({ partial: { txid, vout: Number(vout) } })) {
+          if (o.basketId === undefined || o.basketId === null) continue; // paid away, or no longer kept
+          names ??= new Map((await w.wallet.storage.findOutputBaskets({ partial: {} })).map((b) => [b.basketId, b.name]));
+          // A basket we can't name counts as the wallet's own.
+          out.push({ outpoint, basket: names.get(o.basketId) ?? 'default', ...(o.lockingScript && { script: Buffer.from(o.lockingScript).toString('hex') }) });
+        }
+      }
+      return out;
     },
     txStatus: storageTxStatus(w.wallet),
     heldTxids: async () => {
@@ -642,10 +658,8 @@ export const UNAUTHENTICATED = new Set(['getVersion', 'isAuthenticated']);
  */
 export const SERVE_MAX_USD_PER_ACTION = 1;
 
-/** Does any output carry a BSV-20/21 inscription (the token transfer JSON inside an ord envelope)? */
-const BSV20_MARK = Buffer.from('"p":"bsv-20"').toString('hex');
-export const hasTokenOutputs = (args: CreateActionArgs) =>
-  (args.outputs ?? []).some((o) => typeof o.lockingScript === 'string' && o.lockingScript.toLowerCase().includes(BSV20_MARK));
+/** Does any output carry a BSV-20/21 token inscription? */
+export const hasTokenOutputs = (args: CreateActionArgs) => (args.outputs ?? []).some((o) => isTokenScript(o.lockingScript));
 
 /** Outpoints the site named that are the wallet's own (its tokens, ordinals or coins). */
 export const namedOwnedInputs = (args: CreateActionArgs, owned: ReadonlySet<string>) =>
@@ -1300,7 +1314,16 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     }
     if (call === 'createAction') {
       const a = args as unknown as CreateActionArgs;
-      const owned = a.inputs?.length && w.owned ? await w.owned().catch(() => null) : new Set<string>();
+      const named = (a.inputs ?? []).map((i) => i?.outpoint);
+      if (!named.every(isPlainOutpoint)) return send(res, 400, refusal('bwalletx serve: an input must name its coin as <txid>.<output number>, in lower case'), origin);
+      // Every coin of the wallet the site names, whatever basket it is in: its money, tokens and collectibles.
+      const owned = named.length
+        ? await (async () => {
+            const all = new Set(w.owned ? await w.owned() : []);
+            if (w.holding) for (const op of walletCoins(await w.holding(named), madeBy(readLog(o.account), host))) all.add(op);
+            return all;
+          })().catch(() => null)
+        : new Set<string>();
       if (!owned) return send(res, 503, refusal('bwalletx serve: could not read the wallet to check inputs; try again'), origin);
       if (!o.allowTokenTransfers) {
         const mine = namedOwnedInputs(a, owned);

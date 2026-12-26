@@ -242,3 +242,51 @@ it('what a site adds is logged with its txid, so it can find it again', async ()
   expect(readLog(s.account).at(-1)).toMatchObject({ action: 'brc100-internalizeAction', site: 'a.example', txid: mail.txid });
   expect((await s.post('listOutputs', { basket: 'inbox' })).body.totalOutputs).toBe(1);
 });
+
+describe('tokens and collectibles under the caps', () => {
+  it("naming one of the wallet's tokens as an input is refused, in any basket", async () => {
+    const s = await setup();
+    const args = { description: 'move a token', inputBEEF: s.token.beef, inputs: [{ outpoint: `${s.token.txid}.0`, inputDescription: 'a token', unlockingScriptLength: 108 }], outputs: [{ lockingScript: addr(), satoshis: 1, outputDescription: 'to someone' }] };
+    const r = await s.post('createAction', args);
+    expect(r.status, JSON.stringify(r.body)).toBe(400);
+    expect(String(r.body.message)).toMatch(/tokens or ordinals/);
+    expect(s.calls).toEqual([]);
+  });
+
+  it('a site can still spend a record it made itself', async () => {
+    const s = await setup();
+    const a = await s.post('createAction', record());
+    const mine = (await s.wallet.listOutputs({ basket: 'notes', include: 'entire transactions' })) as { outputs: { outpoint: string }[]; BEEF: number[] };
+    const r = await s.post('createAction', { description: 'update the record', inputBEEF: mine.BEEF, inputs: [{ outpoint: mine.outputs[0].outpoint, inputDescription: 'old record', unlockingScriptLength: 108 }], outputs: [] });
+    expect(a.status).toBe(200);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.signableTransaction).toBeTruthy();
+    // Another site can't.
+    const b = await s.post('createAction', { description: 'take the record', inputBEEF: mine.BEEF, inputs: [{ outpoint: mine.outputs[0].outpoint, inputDescription: 'old record', unlockingScriptLength: 108 }], outputs: [] }, 'b.example');
+    expect(b.status).toBe(400);
+  });
+
+  it('a token output is recognised however its text is written', () => {
+    const has = (body: string, type = 'text/plain') => hasTokenOutputs({ description: 'x', outputs: [{ lockingScript: inscription(body, type), satoshis: 1, outputDescription: 'x' }] });
+    expect(has('{"p":"bsv-20","op":"transfer"}')).toBe(true);
+    expect(has('{ "p" : "bsv-20" }')).toBe(true);
+    expect(has('{"p":"\\u0062sv-20"}')).toBe(true);
+    expect(has('{"p":"BSV-21"}')).toBe(true);
+    expect(has('{}', 'application/bsv-20')).toBe(true);
+    expect(has('hello')).toBe(false);
+    expect(has('{"p":"other"}', 'application/json')).toBe(false);
+  });
+
+  it("with --allow-token-transfers a named coin counts as the wallet's money, never as the site's", async () => {
+    const s = await setup(['a.example'], { allowTokenTransfers: true, maxUsdPerAction: 1 });
+    // 4,000,000 sats ($2 here) the owner keeps in the lock basket.
+    const kept = mined([{ lockingScript: s.lock, satoshis: 4_000_000 }]);
+    await s.wallet.internalizeAction({ tx: kept.tx, outputs: [{ outputIndex: 0, protocol: 'basket insertion', insertionRemittance: { basket: 'lock' } }], description: 'locked coins' });
+    const args = (outpoint: string) => ({ description: 'move the coin', inputBEEF: kept.beef, inputs: [{ outpoint, inputDescription: 'a coin', unlockingScriptLength: 108 }], outputs: [{ lockingScript: addr(), satoshis: 4_000_000, outputDescription: 'to someone' }] });
+    const r = await s.post('createAction', args(`${kept.txid}.0`));
+    expect(r.status, JSON.stringify(r.body)).toBe(400);
+    expect(String(r.body.message)).toMatch(/per-payment cap/);
+    // Another spelling of the same coin is not a different coin.
+    for (const op of [`${kept.txid.toUpperCase()}.0`, `${kept.txid}.00`]) expect((await s.post('createAction', args(op))).status, op).toBe(400);
+  });
+});
