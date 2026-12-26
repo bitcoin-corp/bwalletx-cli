@@ -28,6 +28,7 @@ import { repairStaleProofs, type RepairResult } from './proofs/proofRepair.js';
 import { syncProofs, type SyncResult } from './proofs/proofSync.js';
 import { bearerOf, checkToken, comparisonCode, issueToken } from './servePairing.js';
 import { randomBytes } from 'node:crypto';
+import { pinnedProtocolRefusal } from './pinnedProtocols.js';
 import { reservedProtocolRefusal } from './reservedProtocols.js';
 import { basketRefusal, isPlainOutpoint, isTokenBasket, isTokenScript, labelRefusal, listForSite, madeBy, walletCoins, type Held } from './siteScope.js';
 
@@ -1248,8 +1249,8 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
 
   const run = async (res: ServerResponse, call: string, args: Record<string, unknown>, host: string, origin: string, ctx: Ctx) => {
     let sats = 0;
-    // The wallet's own protocols (paymail ownership, Locks, bTrust…), in every mode: b-Aware 612/931.
-    const reservedWhy = reservedProtocolRefusal(call, args);
+    // Protocols pinned to one site (pinnedProtocols.ts), and the wallet's own (paymail ownership, Locks, bTrust…), in every mode: b-Aware 612/931.
+    const reservedWhy = reservedProtocolRefusal(call, args) ?? pinnedProtocolRefusal(args, origin);
     if (reservedWhy) {
       say(`refused ${host} ${call}: ${reservedWhy}`);
       return send(res, 400, refusal(`bwalletx serve: ${reservedWhy}`), origin);
