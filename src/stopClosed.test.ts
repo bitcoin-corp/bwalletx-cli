@@ -9,6 +9,10 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { OrdLockV2 } from '@1sat/templates';
 import { P2PKH, PrivateKey, Transaction } from '@bsv/sdk';
+import { viaFetch } from '../test/viaFetch';
+import { setPublicTransport } from './publicFetch.js';
+
+setPublicTransport(viaFetch); // the fake paymail host below is a stubbed fetch
 
 const ROOT = mkdtempSync(join(tmpdir(), 'bwx-stopclosed-'));
 let n = 0;

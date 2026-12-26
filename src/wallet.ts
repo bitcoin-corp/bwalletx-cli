@@ -4,11 +4,13 @@
  * then basic paymentDestination). Keys only ever live in memory, decrypted from the key file.
  *
  * A paymail host chooses the scripts (and, for P2P, the amounts) it wants paid. Those are checked against what the
- * person asked to send before anything is signed: see checkPaymentOutputs.
+ * person asked to send before anything is signed: see checkPaymentOutputs. It also chooses the URLs called next, so every
+ * request to one goes through publicFetch.ts: https to a public address only.
  */
 import { ARC, P2PKH, PrivateKey, SatoshisPerKilobyte, Script, Transaction } from '@bsv/sdk';
 import { assertMaySend } from './gate.js';
 import { getJson, WOC } from './market.js';
+import { checkPublicUrl, publicFetch, publicJson } from './publicFetch.js';
 
 export const DEFAULT_SATS_PER_KB = 100;
 export const ARC_URL = 'https://arc.gorillapool.io';
@@ -82,28 +84,28 @@ export async function resolveDestination(to: string, sats: number, sender: strin
   if (!to.includes('@')) {
     return { outputs: [{ script: new P2PKH().lock(to).toHex(), satoshis: sats }] };
   }
-  const [alias, domain] = to.toLowerCase().split('@');
-  if (!alias || !domain) throw new Error(`Bad paymail ${to}`);
-  const caps = (await getJson<{ capabilities?: Record<string, unknown> }>(`https://${domain}/.well-known/bsvalias`)).capabilities ?? {};
+  const [alias, domain, more] = to.toLowerCase().split('@');
+  // A plain host name, with a port at most: nothing that turns the lookup into some other URL.
+  if (!alias || !domain || more !== undefined || !/^[a-z0-9.-]+(:\d{1,5})?$/.test(domain)) throw new Error(`Bad paymail ${to}`);
+  const caps = (await publicJson<{ capabilities?: Record<string, unknown> }>(`https://${domain}/.well-known/bsvalias`)).capabilities ?? {};
   const fill = (u: string) => u.replace('{alias}', alias).replace('{domain.tld}', domain);
   const p2pDest = caps['2a40af698840'];
   const p2pRecv = caps['5f1323cddf31'];
   if (typeof p2pDest === 'string' && typeof p2pRecv === 'string') {
-    const r = await getJson<{ outputs?: unknown; reference?: unknown }>(fill(p2pDest), 15_000, {
+    const receive = checkPublicUrl(fill(p2pRecv)).href; // checked before anything is asked of this host
+    const r = await publicJson<{ outputs?: unknown; reference?: unknown }>(fill(p2pDest), {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ satoshis: sats }),
     });
     // The host chooses these: never pay them unchecked, and never fall back to another path when they fail the check.
     const outputs = checkPaymentOutputs(to, r?.outputs, sats);
     if (typeof r.reference !== 'string' || !r.reference) throw new PaymentOutputMismatch(`Payment to ${to} refused: the paymail host returned no reference. Nothing was sent.`);
-    return { outputs, p2p: { url: fill(p2pRecv), reference: r.reference } };
+    return { outputs, p2p: { url: receive, reference: r.reference } };
   }
   const basic = caps.paymentDestination;
   if (typeof basic === 'string') {
-    const r = await getJson<{ output: string }>(fill(basic), 15_000, {
+    const r = await publicJson<{ output: string }>(fill(basic), {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ senderHandle: sender, senderName: 'bwalletx-cli', dt: new Date().toISOString(), amount: sats, purpose: 'bwalletx send' }),
     });
     if (!r?.output) throw new Error('Paymail returned no output');
@@ -166,13 +168,12 @@ export async function broadcast(tx: Transaction): Promise<string> {
 /** Hand a P2P paymail payment to the receiver (it broadcasts too). */
 export async function notifyP2p(p2p: NonNullable<Destination['p2p']>, tx: Transaction, sender: string) {
   assertMaySend('the payment to the paymail receiver');
-  const res = await fetch(p2p.url, {
+  const res = await publicFetch(p2p.url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ hex: tx.toHex(), reference: p2p.reference, metadata: { sender, note: 'bwalletx' } }),
-    signal: AbortSignal.timeout(20_000),
+    timeoutMs: 20_000,
   });
-  if (!res.ok) throw new Error(`Paymail receiver refused the payment (${res.status}): ${(await res.text()).slice(0, 200)}`);
+  if (res.status < 200 || res.status > 299) throw new Error(`Paymail receiver refused the payment (${res.status}): ${res.text.slice(0, 200)}`);
 }
 
 export const addressOf = (wif: string) => PrivateKey.fromWif(wif).toAddress();

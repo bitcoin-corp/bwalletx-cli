@@ -9,6 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { P2PKH, PrivateKey, Transaction } from '@bsv/sdk';
 import { checkPaymentOutputs, MAX_PAYMAIL_OUTPUTS, PaymentOutputMismatch, resolveDestination } from './wallet.js';
+import { viaFetch } from '../test/viaFetch';
+import { setPublicTransport } from './publicFetch.js';
+
+setPublicTransport(viaFetch); // the fake paymail host below is a stubbed fetch
 
 const HOST = 'pay.example.test';
 const TO = `bob@${HOST}`;
