@@ -10,7 +10,8 @@
  *                                a payment for it is already on its way.
  * The payment comes from the account's own BRC-100 wallet and passes the same gate as every spend (kill switch,
  * daily cap, rate limit, strategy rules; paper mode never signs). The quote is checked here too before paying:
- * the dollar price must be within maxUsd and the sats must match it at our own BSV rate.
+ * the dollar price must be within maxUsd and the sats must match it at our own BSV rate; without that rate nothing is
+ * bought.
  * Env: BWALLETX_STORE_API (default https://pay.bwallet.space).
  */
 import { Utils, type CreateActionArgs, type WalletInterface } from '@bsv/sdk';
@@ -152,10 +153,10 @@ export function checkQuote(q: Quote, o: { product: Product; maxUsd: number; rate
   if (!/^76a914[0-9a-f]{40}88ac$/.test(out.script)) return 'Quote output is not a plain address payment';
   if (out.satoshis !== q.sats || !(q.sats > 0)) return 'Quote sats do not match its output';
   if (!/^006a/.test(q.memo_hex)) return 'Quote memo is not a data output';
-  if (o.rate > 0) {
-    const atOurRate = (q.usd / o.rate) * 1e8;
-    if (q.sats > atOurRate * (1 + RATE_TOLERANCE)) return `Quote asks ${q.sats} sats for $${q.usd}; our rate says about ${Math.round(atOurRate)}`;
-  }
+  // The caps are in dollars, so the Store's dollar price is only worth as much as our own rate says it is.
+  if (!(o.rate > 0)) return "Can't check the price: no BSV price from our own source right now. Try again in a minute";
+  const atOurRate = (q.usd / o.rate) * 1e8;
+  if (q.sats > atOurRate * (1 + RATE_TOLERANCE)) return `Quote asks ${q.sats} sats for $${q.usd}; our rate says about ${Math.round(atOurRate)}`;
   return null;
 }
 

@@ -178,6 +178,14 @@ describe('buy', () => {
     expect(r.calls.map((c) => c.path)).toEqual(['quote', 'buy']); // the intent only: never claimed
   });
 
+  test.each([['the price feed is down', new Error('No BSV price')], ['it answers 0', 0], ['it answers nonsense', Number.NaN]])('no BSV price of our own (%s): refused, nothing built', async (_w, rate) => {
+    const r = rig({ rate });
+    const out = await buy({ product: 'theme', maxUsd: 2 });
+    expect(out.ok).toBe(false);
+    expect(out.text).toMatch(/BSV price/);
+    expect(r.createAction).not.toHaveBeenCalled();
+  });
+
   test('202 is pending, NOT bought: asked again a few times, then reported as pending, never released', async () => {
     const r = rig({ claimStatus: 202 });
     const out = await buy({ product: 'theme', fields: { pack: 'vexvoid' }, maxUsd: 2 });
