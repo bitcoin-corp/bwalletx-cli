@@ -293,6 +293,16 @@ export function effectiveAccount(a: LocalLimits, st: OwnerState = readOwnerState
 
 export const hashLoaded = (l: Loaded) => sha256hex(canonical(l));
 
-/** A live strategy may spend only if the owner signed exactly this strategy file for this account. */
-export const liveApproved = (st: OwnerState, name: string, l: Loaded | null) =>
-  !l || l.mode !== 'live' || (st.state === 'ok' && st.settings.accounts[name]?.liveStrategy === hashLoaded(l));
+/**
+ * Do the strategy rules in force match what the owner signed? A live strategy may spend only if the owner signed exactly
+ * that file for this account, and once one is signed, spending without it (file gone, never properly unloaded) is
+ * refused too: otherwise deleting a file would lift the owner's rules. Paper signs nothing, so it always passes.
+ */
+export const liveApproved = (st: OwnerState, name: string, l: Loaded | null) => {
+  const signed = st.state === 'ok' ? (st.settings.accounts[name]?.liveStrategy ?? null) : null;
+  if (!l) return signed === null;
+  return l.mode !== 'live' || (signed !== null && signed === hashLoaded(l));
+};
+
+/** Is a live strategy in force for this account: loaded, or signed by the owner and not unloaded since? */
+export const liveInForce = (st: OwnerState, name: string, l: Loaded | null) => l?.mode === 'live' || (st.state !== 'unset' && !!st.settings?.accounts[name]?.liveStrategy);

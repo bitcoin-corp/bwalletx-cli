@@ -7,6 +7,8 @@ import { buildPurchase, marketFeeSats, verifyPurchase } from './buy.js';
 import { getPassphrase } from './passphrase.js';
 import { gateAction, preBroadcastCheck, sendsStopped, StoppedBeforeSending } from './gate.js';
 import { callPhone } from './paired.js';
+import { liveInForce, readOwnerState } from './owner.js';
+import { OwnerRefused, OwnerSession } from './ownerGate.js';
 import { DIRECTORY_LINE, NotOfferedError, isDirectoryOnly, notOffered } from './directoryOnly.js';
 
 // ---- paired accounts: the phone holds the keys and runs its own checks (paired.ts) ----
@@ -343,7 +345,7 @@ async function buyDryRun(id: string, maxUsd: number): Promise<BuyResult> {
   };
 }
 
-export async function strategyLoad(file: string, account: string | undefined, live: boolean, now = Date.now()) {
+export async function strategyLoad(file: string, account: string | undefined, live: boolean, now = Date.now(), owner?: OwnerSession) {
   const a = resolveAccount(account);
   const r = parseStrategy(readFileSync(file, 'utf8'));
   if (!r.ok) throw new Error(`Strategy refused:\n  - ${r.errors.join('\n  - ')}`);
@@ -352,11 +354,15 @@ export async function strategyLoad(file: string, account: string | undefined, li
     await callPhone(a.name, 'strategy_load', { strategy: r.strategy });
     return { account: a.name, mode: 'paper' as const, strategy: r.strategy };
   }
+  needOwnerFor(a.name, 'loading another over it', owner);
   const mode: Loaded['mode'] = live ? 'live' : 'paper';
   let startValueUsd: number | undefined;
   if (live && r.strategy.rules.stop?.downPct) startValueUsd = (await balance(a.name)).totalUsd;
   setLoaded(a.name, { strategy: r.strategy, mode, loadedAt: now, ...(startValueUsd !== undefined && { startValueUsd }) });
-  if (mode === 'paper') setPaper(a.name, null);
+  if (mode === 'paper') {
+    setPaper(a.name, null);
+    dropApproval(a.name, owner); // a live one is signed by the caller (approveLiveStrategy)
+  }
   appendLog(a.name, { at: now, action: 'strategy', detail: `Loaded ${r.strategy.name} v${r.strategy.version} (${mode})`, usd: 0 });
   return { account: a.name, mode, strategy: r.strategy };
 }
@@ -371,13 +377,26 @@ export const strategyShow = async (account?: string) => {
   return l ? { account: a.name, ...l, ...(l.mode === 'paper' && { paper: getPaper(a.name) }) } : { account: a.name, strategy: null };
 };
 
-export const strategyUnload = (account?: string) => {
+/** Does taking away what is loaded now need the owner PIN? Yes while a live strategy is in force. */
+export const strategyNeedsOwner = (account?: string) => {
+  const a = resolveAccount(account);
+  return a.kind !== 'paired' && liveInForce(readOwnerState(), a.name, getLoaded(a.name));
+};
+/** A live strategy's rules are the owner's: only a session opened with the PIN (requireOwner) takes them away. */
+const needOwnerFor = (name: string, what: string, owner?: OwnerSession) => {
+  if (!owner && strategyNeedsOwner(name)) throw new OwnerRefused(`Refused: ${name} has a live strategy, and ${what} needs the owner PIN. Run it yourself in your own terminal.`);
+};
+const dropApproval = (name: string, owner?: OwnerSession) => void owner?.update((b) => void (OwnerSession.entry(b, name).liveStrategy = null));
+
+export const strategyUnload = (account?: string, owner?: OwnerSession) => {
   const a = resolveAccount(account);
   if (a.kind === 'paired') throw new Error('Unload a paired account’s strategy in bWalletX (Agents › Strategy › Unload).');
+  needOwnerFor(a.name, 'unloading it', owner);
   const l = getLoaded(a.name);
-  if (!l) return false;
+  if (!l && !strategyNeedsOwner(a.name)) return false;
   setLoaded(a.name, null);
-  appendLog(a.name, { at: Date.now(), action: 'strategy', detail: `Unloaded ${l.strategy.name}`, usd: 0 });
+  dropApproval(a.name, owner);
+  appendLog(a.name, { at: Date.now(), action: 'strategy', detail: `Unloaded ${l?.strategy.name ?? 'the approved live strategy'}${owner ? ' (owner PIN)' : ''}`, usd: 0 });
   return true;
 };
 

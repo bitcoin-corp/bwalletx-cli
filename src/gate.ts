@@ -39,7 +39,7 @@ export type GateInput = {
   action: ActionRequest;
   extra?: Omit<RuleState, 'spentTodayUsd' | 'spentTotalUsd'>;
   now: number;
-  /** false when a live strategy is loaded that the owner has not signed (owner.ts). Default true (pure tests). */
+  /** false when the live strategy in force is not the one the owner signed (owner.ts liveApproved). Default true (pure tests). */
   liveApproved?: boolean;
 };
 export type GateResult =
@@ -64,7 +64,9 @@ export const evaluateGate = ({ account, stopAll, log, loaded, book, action: a, e
   );
   if (!acct.ok) return refuse(acct.reason, acct.reason.startsWith('Over today') ? 'dailyCap' : 'stop');
   // A live strategy file the owner did not sign with the PIN (hand-edited, or loaded live before 0.6.0).
-  if (!paper && loaded && !liveOk) return refuse('Live strategy not approved with the owner PIN (run `bwalletx strategy load <file> --live` in your own terminal)', 'owner');
+  if (!loaded && !liveOk)
+    return refuse('The live strategy the owner approved is not loaded any more. Load it again (`bwalletx strategy load <file> --live`) or drop it (`bwalletx strategy unload`); both take the owner PIN', 'owner');
+  if (!paper && !liveOk) return refuse('Live strategy not approved with the owner PIN (run `bwalletx strategy load <file> --live` in your own terminal)', 'owner');
   // Bigger spends wait for the owner (bAgents approvals). Paper fills never need it.
   const limit = account?.approveAboveUsd;
   if (!paper && limit != null && a.usd > limit) return refuse(`Needs owner approval: over $${limit} per action`, 'approval');

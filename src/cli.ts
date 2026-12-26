@@ -423,9 +423,14 @@ strategy
   .option('--live', 'run live with real money (default: paper, $100 pretend book)')
   .action(
     run(async (file: string, o: { account?: string; live?: boolean }) => {
-      // Live = real money: the owner PIN at a terminal (BWALLETX_YES does not skip it). Paper needs nothing.
-      const owner = o.live ? await og.requireOwner(`load ${file} LIVE (real money) into ${resolveAccount(o.account).name}`) : null;
-      const r = await act.strategyLoad(file, o.account, !!o.live);
+      // Live = real money: the owner PIN at a terminal (BWALLETX_YES does not skip it). So does paper over a live one.
+      const name = resolveAccount(o.account).name;
+      const owner = o.live
+        ? await og.requireOwner(`load ${file} LIVE (real money) into ${name}`)
+        : act.strategyNeedsOwner(name)
+          ? await og.requireOwner(`replace ${name}'s live strategy with ${file} on paper`)
+          : undefined;
+      const r = await act.strategyLoad(file, o.account, !!o.live, undefined, owner);
       if (owner && r.mode === 'live') og.approveLiveStrategy(owner, r.account);
       print(r, () => `Loaded "${r.strategy.name}" v${r.strategy.version} into ${r.account} (${r.mode}${r.mode === 'paper' ? ', $100 paper book' : ''})`);
     }),
@@ -437,7 +442,13 @@ strategy
 strategy
   .command('unload')
   .option('-a, --account <name>')
-  .action(run((o: { account?: string }) => console.log(act.strategyUnload(o.account) ? 'Unloaded' : 'No strategy loaded')));
+  .action(
+    run(async (o: { account?: string }) => {
+      const name = resolveAccount(o.account).name;
+      const owner = act.strategyNeedsOwner(name) ? await og.requireOwner(`unload ${name}'s live strategy`) : undefined;
+      console.log(act.strategyUnload(name, owner) ? 'Unloaded' : 'No strategy loaded');
+    }),
+  );
 
 program
   .command('agent')
