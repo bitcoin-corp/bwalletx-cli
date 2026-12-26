@@ -5,14 +5,15 @@ import { bsvBalanceSats, bsvUsd, listings, normTokenId, outpointUnspent, overlay
 import { P2PKH, PrivateKey, Transaction } from '@bsv/sdk';
 import { buildPurchase, marketFeeSats, verifyPurchase } from './buy.js';
 import { getPassphrase } from './passphrase.js';
-import { gateAction, preBroadcastCheck, StoppedBeforeSending } from './gate.js';
+import { gateAction, preBroadcastCheck, sendsStopped, StoppedBeforeSending } from './gate.js';
 import { callPhone } from './paired.js';
 import { DIRECTORY_LINE, NotOfferedError, isDirectoryOnly, notOffered } from './directoryOnly.js';
 
 // ---- paired accounts: the phone holds the keys and runs its own checks (paired.ts) ----
 type PhoneBalance = { bsv: { sats: number; usd: number | null }; tokens: { id: string; sym?: string; amount: string; dec?: number }[]; paper: unknown };
 const phoneDo = async (name: string, action: string, params: unknown): Promise<{ ok: boolean; text: string; txid?: string }> => {
-  if (allStopped()) return { ok: false, text: 'Refused: all agents are stopped (bwalletx resume)' };
+  const stopped = sendsStopped(name);
+  if (stopped) return { ok: false, text: `Refused: ${stopped} (bwalletx resume)` };
   try {
     const r = await callPhone<{ text: string; txid: string | null }>(name, action, params);
     if (r.txid) appendLog(name, { at: Date.now(), action, detail: r.text, usd: 0, txid: r.txid });
@@ -24,7 +25,6 @@ const phoneDo = async (name: string, action: string, params: unknown): Promise<{
 import { parseStrategy, type Loaded, type PaperBook, type AgentLogEntry } from './strategy.js';
 import {
   DEFAULT_DAILY_CAP_USD,
-  allStopped,
   appendLog,
   getLoaded,
   getPaper,

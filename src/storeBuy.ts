@@ -180,7 +180,7 @@ export const PENDING_REPEATS_MS = [5_000, 10_000, 15_000];
  * with its ancestors, and the action leaves `nosend`, so its change can be spent again. 'refused' only when the
  * network answered no for this txid; anything unclear is 'unknown' and the payment is kept.
  */
-async function sendOwnPayment(w: WalletInterface, txid: string): Promise<'sent' | 'refused' | 'unknown'> {
+async function sendOwnPayment(w: WalletInterface, txid: string): Promise<'sent' | 'refused' | 'unknown' | { stopped: string }> {
   const refused = new Set(['failed', 'invalidTx', 'doubleSpend']);
   const verdict = (rows: unknown): string | undefined =>
     Array.isArray(rows) ? (rows as { txid?: string; status?: string }[]).find((x) => x?.txid === txid)?.status : undefined;
@@ -189,6 +189,7 @@ async function sendOwnPayment(w: WalletInterface, txid: string): Promise<'sent' 
     const st = verdict(r.sendWithResults);
     return st === undefined ? 'unknown' : refused.has(st) ? 'refused' : 'sent';
   } catch (e) {
+    if (e instanceof StoppedBeforeSending) return { stopped: e.message };
     const x = e as { sendWithResults?: unknown; reviewActionResults?: unknown };
     const st = verdict(x?.sendWithResults) ?? verdict(x?.reviewActionResults);
     return st !== undefined && refused.has(st) ? 'refused' : 'unknown';
@@ -280,6 +281,11 @@ async function paidBuy(d: StoreDeps, acct: StoreAccount, o: BuyOpts, q: Quote, a
 
     // 2. The account's own wallet broadcasts it (ancestors included) and its change becomes spendable.
     const sent = await sendOwnPayment(acct.wallet, txid);
+    if (typeof sent === 'object') {
+      await acct.wallet.abortAction({ reference: txid }).catch(() => null);
+      failed(`not sent, released: ${sent.stopped}`);
+      return { ok: false, text: sent.stopped, quote: q };
+    }
     if (sent === 'refused') {
       failed('the network refused the payment');
       return { ok: false, text: `Not bought: the network refused the payment for ${label}. Nothing was paid.`, txid, quote: q };

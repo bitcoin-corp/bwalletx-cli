@@ -156,6 +156,32 @@ export class StoppedBeforeSending extends Error {
 }
 
 /**
+ * Why nothing may be sent right now, or null: STOP (the file, or owner settings that say so or don't verify), or
+ * `name`'s own stopped flag. Read from disk each time; anything that can't be read counts as stopped.
+ */
+export const sendsStopped = (name?: string): string | null => {
+  try {
+    if (allStopped()) return 'all agents are stopped';
+    if (name === undefined) return null;
+    const a = resolveAccount(name);
+    return effectiveAccount(a, readOwnerState()).stopped ? 'this agent account is stopped' : null;
+  } catch (e) {
+    return `could not read the stop switch or the account (${e instanceof Error ? e.message : String(e)})`;
+  }
+};
+
+/**
+ * The stop check at the very last step of EVERY way money can leave, gated spend or not. The functions that reach the
+ * network or the phone call it themselves (wallet.ts broadcast and notifyP2p, repair.ts, brc100.ts guardSends and
+ * relayToArc, paired.ts PhoneSession.call, mint.ts), so a command that forgets to check still sends nothing.
+ * It checks STOP only: caps and approvals belong to the spend itself (gateAction, preBroadcastCheck).
+ */
+export const assertMaySend = (what: string, name?: string): void => {
+  const why = sendsStopped(name);
+  if (why) throw new StoppedBeforeSending(`Stopped before sending: ${what} was not sent: ${why} (bwalletx resume)`, 'stop');
+};
+
+/**
  * The last check before anything leaves the machine (a broadcast, a payee host, a toolbox createAction that sends).
  * gateAction runs once at the start of a spend; between it and the broadcast the key is unlocked, a paymail
  * resolved, a tx built and maybe a confirm prompt answered, which can take a while. This re-reads, from disk:

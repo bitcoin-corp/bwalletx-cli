@@ -7,6 +7,7 @@
  * person asked to send before anything is signed: see checkPaymentOutputs.
  */
 import { ARC, P2PKH, PrivateKey, SatoshisPerKilobyte, Script, Transaction } from '@bsv/sdk';
+import { assertMaySend } from './gate.js';
 import { getJson, WOC } from './market.js';
 
 export const DEFAULT_SATS_PER_KB = 100;
@@ -140,6 +141,7 @@ export async function buildSend(payWif: string, dest: Destination, satsPerKb = D
 
 export async function broadcast(tx: Transaction): Promise<string> {
   const txid = tx.id('hex');
+  assertMaySend(`transaction ${txid}`);
   let arcErr = 'unknown';
   try {
     const arc = await tx.broadcast(new ARC(ARC_URL));
@@ -163,6 +165,7 @@ export async function broadcast(tx: Transaction): Promise<string> {
 
 /** Hand a P2P paymail payment to the receiver (it broadcasts too). */
 export async function notifyP2p(p2p: NonNullable<Destination['p2p']>, tx: Transaction, sender: string) {
+  assertMaySend('the payment to the paymail receiver');
   const res = await fetch(p2p.url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

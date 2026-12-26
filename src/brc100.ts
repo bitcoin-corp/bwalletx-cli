@@ -19,9 +19,9 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import type { CreateActionArgs, WalletInterface } from '@bsv/sdk';
 import type { Wallet } from '@bsv/wallet-toolbox';
-import { gateAction, preBroadcastCheck, StoppedBeforeSending } from './gate.js';
+import { assertMaySend, gateAction, preBroadcastCheck, sendsStopped, StoppedBeforeSending } from './gate.js';
 import { bsvUsd } from './market.js';
-import { allStopped, appendLog, home, withSpendLock } from './store.js';
+import { appendLog, home, withSpendLock } from './store.js';
 import { utxos } from './wallet.js';
 import type { AgentKeys } from './keyfile.js';
 import { repairStaleProofs, type RepairResult } from './proofs/proofRepair.js';
@@ -68,12 +68,33 @@ export type MonitorTasks = { _tasks: { name: string; trigger: (now: number) => {
  * posts to the network; CheckForProofs only re-queues for it). While STOP is on it must send nothing: the task's
  * trigger says "not now", so queued txs stay queued until `bwalletx resume`. Proof and status tasks keep running.
  */
-export function holdSendsWhileStopped(monitor: MonitorTasks, stopped: () => boolean = allStopped) {
+export function holdSendsWhileStopped(monitor: MonitorTasks, stopped: () => boolean = () => sendsStopped() !== null) {
   for (const task of monitor._tasks) {
     if (task.name !== 'SendWaiting') continue;
     const trigger = task.trigger.bind(task);
     task.trigger = (now: number) => (stopped() ? { run: false } : trigger(now));
   }
+}
+
+/**
+ * Every wallet the CLI opens goes through here: while STOP is on (or the account is stopped) it signs nothing that
+ * could be sent (createAction, signAction), and its services hand nothing to the network (postBeef, which every local
+ * toolbox send ends in: an immediate send, a sendWith, the monitor's queue). A queued tx stays queued.
+ */
+export function guardSends(wallet: Wallet, services: { postBeef: (...a: never[]) => unknown }, account?: string) {
+  const w = wallet as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+  for (const m of ['createAction', 'signAction']) {
+    const real = w[m].bind(wallet);
+    w[m] = async (...a) => {
+      assertMaySend('the payment', account);
+      return real(...a);
+    };
+  }
+  const post = services.postBeef.bind(services) as (...a: never[]) => unknown;
+  services.postBeef = async (...a: never[]) => {
+    assertMaySend('the transaction', account);
+    return post(...a);
+  };
 }
 
 /** The storage the bWalletX app syncs every account to (1Sat Storage). */
@@ -85,12 +106,13 @@ export const SHARED_STORAGE_URL = 'https://wallet.1sat.app';
  * storage in the app must be that remote too (Settings › Wallet Backup), not the phone's local store.
  * No local monitor: with a remote active store the storage server broadcasts and tracks proofs.
  */
-export async function openSharedWallet(keys: AgentKeys, url = SHARED_STORAGE_URL): Promise<AgentWallet> {
+export async function openSharedWallet(keys: AgentKeys, url = SHARED_STORAGE_URL, account?: string): Promise<AgentWallet> {
   const rootKey = PrivateKey.fromWif(keys.identityPk);
   const keyDeriver = new CachedKeyDeriver(rootKey);
   const storage = new WalletStorageManager(keyDeriver.identityKey);
   const services = new Services('main');
   const wallet = new toolbox.Wallet({ chain: 'main', keyDeriver: keyDeriver as never, storage, services });
+  guardSends(wallet as unknown as Wallet, services as never, account);
   await storage.addWalletStorageProvider(new toolbox.StorageClient(wallet, url));
   await storage.makeAvailable();
   return {
@@ -124,9 +146,10 @@ export async function openWallet(account: string, keys: AgentKeys): Promise<Agen
   await storage.addWalletStorageProvider(active);
   const monitor = new Monitor(Monitor.createDefaultWalletMonitorOptions('main', storage, services));
   monitor.addDefaultTasks();
-  holdSendsWhileStopped(monitor as unknown as MonitorTasks);
+  holdSendsWhileStopped(monitor as unknown as MonitorTasks, () => sendsStopped(account) !== null);
   // `as never`: same CJS class at runtime; TypeScript only sees the ESM typings for our require.
   const wallet = new toolbox.Wallet({ chain: 'main', keyDeriver: keyDeriver as never, storage, services, monitor });
+  guardSends(wallet as unknown as Wallet, services as never, account);
   return {
     wallet,
     identityKey,
@@ -134,7 +157,7 @@ export async function openWallet(account: string, keys: AgentKeys): Promise<Agen
     db: knex as unknown as import('./repair.js').Db,
     sendWaiting: async () => {
       // A queued (delayed) tx is broadcast here: never while STOP is on. It stays queued until `bwalletx resume`.
-      if (allStopped()) return;
+      if (sendsStopped(account)) return;
       await monitor.runTask('SendWaiting').catch(() => undefined);
     },
     startMonitor: () => {
@@ -305,6 +328,7 @@ export function outgoingSats(args: CreateActionArgs, owned: ReadonlySet<string> 
 export async function relayToArc(result: unknown, url = 'https://arc.gorillapool.io') {
   const tx = (result as { tx?: number[] } | null)?.tx;
   if (!tx?.length) return;
+  assertMaySend('the transaction');
   const t = sdk.Transaction.fromAtomicBEEF(Array.from(tx));
   let rawTx: string;
   try {

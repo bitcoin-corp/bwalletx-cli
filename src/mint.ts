@@ -11,6 +11,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { home } from './limits.js';
+import { assertMaySend } from './gate.js';
 import { bsvUsd } from './market.js';
 import { PhoneSession, type MintInfo } from './paired.js';
 import { appendLog, readConfig, resolveAccount } from './store.js';
@@ -185,6 +186,7 @@ export async function runMint(items: Item[], o: RunOpts): Promise<Summary> {
   if (!steps.length) return summary;
   const account = resolveAccount(o.account);
   if (account.kind !== 'paired') throw new Error(`Minting runs on the phone: "${account.name}" must be a paired account (bwalletx login).`);
+  assertMaySend('the mint', account.name);
   const s = await PhoneSession.open(account.name);
   try {
     const info = await s.call<{ scopes: string[]; mint: MintInfo | null }>('info');
@@ -210,6 +212,7 @@ export async function runMint(items: Item[], o: RunOpts): Promise<Summary> {
       const content = big
         ? { uploadId: await upload(s, it, out), bytes: it.bytes }
         : { base64Content: readFileSync(it.file).toString('base64') };
+      assertMaySend(`"${it.title}"`, account.name); // a stop part way through a batch holds the rest
       const r = await s.call<MintResult>(
         'mint',
         { ...content, contentType: it.contentType, name: it.title.trim(), description: o.description ?? '', collection },
