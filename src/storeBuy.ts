@@ -257,7 +257,8 @@ async function paidBuy(d: StoreDeps, acct: StoreAccount, o: BuyOpts, q: Quote, a
       ...(await signRequest(acct.wallet, 'agent-buy-claim', { product: o.product, quote_id: q.quote_id, txid, ...(intent ? { intent: '1' } : {}) }, d.now())),
       rawtx,
     });
-    const failed = (detail: string) => d.log(acct.name, { at: d.now(), action: 'failed', detail: `Store buy ${o.product}: ${detail}`, usd: 0, txid });
+    /** `usd`: what left the wallet. 0 when nothing was sent; the full price once it was, so it counts toward the caps. */
+    const failed = (detail: string, usd = 0) => d.log(acct.name, { at: d.now(), action: 'failed', detail: `Store buy ${o.product}: ${detail}`, usd, txid });
 
     // 1. Intent: the Store checks the payment and records its txid. Nothing is posted, so a refusal releases it.
     try {
@@ -311,7 +312,7 @@ async function paidBuy(d: StoreDeps, acct: StoreAccount, o: BuyOpts, q: Quote, a
       return { ok: true, text, txid, quote: q, result: claim.body };
     }
     if (lastError instanceof StoreError && lastError.status >= 400 && lastError.status < 500) {
-      failed(`sent, but the Store refused the claim: ${lastError.message}`);
+      failed(`sent, but the Store refused the claim: ${lastError.message}`, q.usd);
       return {
         ok: false,
         text: `The payment for ${label} was sent, but the Store refused the claim (${lastError.code}). It is not released; email support@bwalletx.com with the txid.`,
