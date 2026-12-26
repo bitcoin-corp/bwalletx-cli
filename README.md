@@ -81,6 +81,7 @@ bwalletx strategy load ./accumulator.json --account trader --live   # real money
 bwalletx strategy show | unload                    # unloading a live one: owner PIN
 bwalletx agent run trader --interval 300          # rule-driven loop; Ctrl-C to stop
 bwalletx log --account trader                     # ~/.bwalletx/log/trader.jsonl
+bwalletx unconfirmed -a trader                    # payments that may or may not have gone out: checked on the network
 bwalletx stop                                     # kill switch: refuse all spending (no PIN)
 bwalletx resume                                   # owner PIN
 bwalletx cap trader 5                             # lower the daily cap (no PIN); raising or "off" needs the owner PIN
@@ -230,6 +231,16 @@ the key itself and skip bwalletx entirely. So for real money:
   and no bwalletx code path, the owner PIN included, can approve a spend;
 - keep key-file accounts small (the balance is the budget);
 - don't give an AI agent a shell on the machine that holds a key-file account with real money.
+
+## Payments we can't confirm
+
+Every payment is written to the activity log before anything leaves the machine, and counts toward the limits from then
+on. When it is done the log says so. If bwalletx is stopped half way, or the network, the Store or the phone never
+answers, the payment stays **not confirmed**: it keeps counting, because the money may have gone.
+
+`bwalletx unconfirmed` lists these and looks each one up. One the network has is settled as sent. For the rest it says
+what to check; if you are sure one was never sent, `bwalletx unconfirmed --not-sent <id>` stops counting it (owner PIN).
+Running the same transaction again counts once.
 
 ## The gate
 

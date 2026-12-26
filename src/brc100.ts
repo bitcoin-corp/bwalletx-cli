@@ -22,6 +22,7 @@ import type { Wallet } from '@bsv/wallet-toolbox';
 import { assertMaySend, gateAction, preBroadcastCheck, sendsStopped, StoppedBeforeSending } from './gate.js';
 import { bsvUsd } from './market.js';
 import { appendLog, home, readLog, withSpendLock } from './store.js';
+import { beginSpend, messageOf, phoneProvesNotSent, startSpend, type Spend } from './spend.js';
 import { utxos } from './wallet.js';
 import type { AgentKeys } from './keyfile.js';
 import { repairStaleProofs, type RepairResult } from './proofs/proofRepair.js';
@@ -94,7 +95,10 @@ export function guardSends(wallet: Wallet, services: { postBeef: (...a: never[])
   }
   const post = services.postBeef.bind(services) as (...a: never[]) => unknown;
   services.postBeef = async (...a: never[]) => {
-    assertMaySend('the transaction', account);
+    // A plain error, not StoppedBeforeSending: by now the wallet has the payment on its books, so this alone doesn't
+    // prove it will never go out.
+    const why = sendsStopped(account);
+    if (why) throw new Error(`Not handed to the network: ${why} (bwalletx resume)`);
     return post(...a);
   };
 }
@@ -592,13 +596,13 @@ export async function pairedBackend(name: string, o: { timeoutMs?: number } = {}
     try {
       if (!session?.isOpen) session = await PhoneSession.open(name);
     } catch (e) {
-      throw new WalletUnreachable(`wallet unreachable: ${(e as Error).message}`);
+      throw Object.assign(new WalletUnreachable(`wallet unreachable: ${(e as Error).message}`), { notAsked: true });
     }
     try {
       return await callBrc100(name, method, args, site, { session, timeoutMs: o.timeoutMs });
     } catch (e) {
-      const err = e as Error & { code?: string };
-      if (err.code) throw err; // the phone answered (refused, cap, user said no)
+      const err = e as Error & { code?: string; notAsked?: boolean };
+      if (err.code || err.notAsked || e instanceof StoppedBeforeSending) throw err; // the phone answered (refused, cap, user said no)
       throw new WalletUnreachable(`wallet unreachable: ${err.message}`);
     }
   };
@@ -938,7 +942,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
   const forced = (opts: Record<string, unknown>, keepKnown: string[]) => ({ ...opts, noSend: true, sendWith: [], returnTXIDOnly: false, knownTxids: keepKnown });
   type Ctx = { committed: boolean };
   type Done =
-    | { out: ActionResult & Record<string, unknown>; full?: number[]; fee: number; noSend: boolean; logAs?: string; logUsd?: number }
+    | { out: ActionResult & Record<string, unknown>; full?: number[]; fee: number; noSend: boolean; logUsd?: number; spend?: Spend }
     | { refused: string };
 
   /**
@@ -1001,6 +1005,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     let fee: number | undefined;
     let feeUsd = 0;
     let totalUsd = 0;
+    let spend: Spend;
     try {
       if (!txid || !full) return await refuse('the wallet returned no transaction to check');
       fee = feeOf(full, p.inputBEEF);
@@ -1016,9 +1021,17 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       const g = gateAction(o.account, { kind: 'send', token: 'BSV', usd: call === 'createAction' ? totalUsd : feeUsd, to: host });
       if (!g.ok) return await refuse(g.reason);
       if (g.paper) return await refuse('paper mode: nothing is signed');
-      // Last check before the send step hands it to the network: STOP, the stop flag and the cap, read again.
+      // Last check before it leaves (to the network, or signed to the site): STOP, the stop flag and the cap, read again,
+      // and the payment goes on record. Counted once toward the rate limit: a signAction's outputs were logged (as a
+      // send) at createAction.
       try {
-        preBroadcastCheck(o.account, call === 'createAction' ? totalUsd : feeUsd, `${host} ${call} ${txid}`);
+        spend = startSpend(o.account, `${host} ${call} ${txid}`, {
+          action: call === 'createAction' || p.sats === 0 ? 'send' : 'brc100-signAction',
+          detail: `${host}: ${call} ${txid}: sending`,
+          usd: call === 'createAction' ? totalUsd : feeUsd,
+          site: host,
+          txid,
+        });
       } catch (e) {
         if (e instanceof StoppedBeforeSending) return await refuse(e.message);
         throw e;
@@ -1029,8 +1042,6 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       throw e;
     }
     ctx.committed = true;
-    // Count each payment once toward the rate limit: a signAction's outputs were logged (as a send) at createAction.
-    const logAs = call === 'createAction' || p.sats === 0 ? 'send' : 'brc100-signAction';
     const logUsd = call === 'createAction' ? totalUsd : feeUsd;
     hold(txid, host, full); // until it is sent
     const sw = [...p.sendWith, ...(p.noSend ? [] : [txid])];
@@ -1054,7 +1065,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
         try {
           sent = await sendStep();
         } catch (e) {
-          throw await sendFailed(e, { call, host, txid, p, logAs, logUsd, ctx });
+          throw await sendFailed(e, { call, host, txid, p, spend, ctx });
         }
       }
       result.sendWithResults = sent.sendWithResults;
@@ -1063,7 +1074,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     if (!p.noSend) delete result.noSendChange;
     if (p.returnTXIDOnly) delete result.tx;
     else if (p.knownTxids.length) result.tx = trimToKnown(full, txid, p.knownTxids);
-    return { out: result, full, fee, noSend: p.noSend, logAs, logUsd };
+    return { out: result, full, fee, noSend: p.noSend, logUsd, spend };
   };
 
   /**
@@ -1074,12 +1085,13 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
    */
   const sendFailed = async (
     e: unknown,
-    c: { call: string; host: string; txid: string; p: Pending; logAs: string; logUsd: number; ctx: Ctx },
+    c: { call: string; host: string; txid: string; p: Pending; spend: Spend; ctx: Ctx },
   ): Promise<Error> => {
     const err = e as Error & { sendWithResults?: unknown };
     const why = err?.message ?? String(e);
     if (c.p.noSend) {
-      // The site's own held builds failed to go; the new one stays held, as it asked.
+      // The site's own held builds failed to go; the new one stays held, as it asked. It counts: it is signed.
+      c.spend.sent({ detail: `${c.host}: ${c.call} ${c.txid} (noSend: built, not sent)` });
       return Object.assign(new Error(`built ${c.txid} and held it as asked, but sending ${c.p.sendWith.join(', ')} failed: ${why}`), {
         txid: c.txid,
         aborted: false,
@@ -1099,6 +1111,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
     if (said && !aborted) say(`${c.host} ${c.call}: the wallet said ${c.txid} was aborted, but storage has it as ${stored ?? 'unknown'}: treating it as sent`);
     if (aborted) {
       release(c.txid);
+      c.spend.notSent({ action: 'failed', detail: `${c.host}: ${c.call} ${c.txid}: not sent (${why}); aborted` });
       c.ctx.committed = false; // runAndRefund gives this call's reservation back
       if (c.call === 'signAction') sessionSpentUsd = Math.max(0, sessionSpentUsd - c.p.usd);
       say(`${c.host} ${c.call}: sending ${c.txid} failed (${why}); aborted, nothing paid`);
@@ -1108,7 +1121,7 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
         sendWithResults: err?.sendWithResults,
       });
     }
-    appendLog(o.account, { at: Date.now(), action: c.logAs, detail: `${c.host}: ${c.call} ${c.txid}: send failed (${why}); it may be on the network`, usd: c.logUsd, site: c.host, txid: c.txid });
+    c.spend.unknown({ detail: `${c.host}: ${c.call} ${c.txid}: send failed (${why}); it may be on the network` });
     say(`${c.host} ${c.call}: sending ${c.txid} failed (${why}); the wallet still has it`);
     return Object.assign(
       new Error(`sending payment ${c.txid} failed (${why}), but the wallet may have shared it already: check ${c.txid} before paying again (retry with sendWith, or abortAction if it never went out)`),
@@ -1369,8 +1382,8 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       let out: unknown;
       let fee = 0;
       let noSend = acts && (args.options as { noSend?: unknown } | undefined)?.noSend === true;
-      let logAs: string | undefined;
       let logUsd: number | undefined;
+      let spend: Spend | undefined;
       if (!w.paired && acts) {
         const d = await localAction(call, args, host, sats, reservedUsd, ctx);
         if ('refused' in d) {
@@ -1380,13 +1393,28 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
         out = d.out;
         fee = d.fee;
         noSend = d.noSend;
-        logAs = d.logAs;
         logUsd = d.logUsd;
+        spend = d.spend;
         // The phone broadcasts what it signs; only the CLI's own wallet needs the ARC nudge (never a noSend build).
         relay(d.out, d.noSend, d.full);
       } else if (!w.paired && (call === 'listActions' || (call === 'listOutputs' && !isTokenBasket(args.basket)))) {
         // A token basket gets this far only with --allow-token-transfers, and then it is listed whole.
         out = await listForSite(call, args, madeBy(readLog(o.account), host), (a) => w.call(call, a, host));
+      } else if (acts) {
+        // The phone signs and sends it. No answer is not a no: only a refusal we know gives the amount back.
+        logUsd = reservedUsd;
+        spend = beginSpend(o.account, { action: call === 'createAction' ? (sats ? 'send' : 'sign') : 'brc100-signAction', detail: `${host}: ${call}: asked the phone`, usd: reservedUsd, site: host });
+        try {
+          out = await w.call(call, args, host);
+        } catch (e) {
+          const detail = `${host}: ${call}: ${messageOf(e)}`;
+          if (phoneProvesNotSent(e)) spend.notSent({ detail: `${detail} (not sent)` });
+          else {
+            ctx.committed = true;
+            spend.unknown({ detail: `${detail}; the phone may have sent it` });
+          }
+          throw e;
+        }
       } else {
         out = await w.call(call, args, host);
       }
@@ -1401,15 +1429,10 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
         const spent = sats + fee;
         const usd = logUsd ?? (spent ? (spent / 1e8) * (await price().catch(() => 0)) : 0);
         const tag = noSend && r?.txid ? ' (noSend: built, not sent)' : '';
-        appendLog(o.account, {
-          at: Date.now(),
-          // A fee-only action is still a spend: it counts toward the rate limit and the daily cap.
-          action: logAs ?? (call === 'createAction' ? (sats ? 'send' : 'sign') : `brc100-${call}`),
-          detail: `${host}: ${call}${a.description ? ` "${a.description}"` : ''}${r?.txid ? ` ${r.txid}` : ''}${sats ? ` (${sats} sats)` : ''}${fee ? ` (fee ${fee} sats)` : ''}${tag}`,
-          usd,
-          site: host,
-          ...(txid && { txid }),
-        });
+        const detail = `${host}: ${call}${a.description ? ` "${a.description}"` : ''}${r?.txid ? ` ${r.txid}` : ''}${sats ? ` (${sats} sats)` : ''}${fee ? ` (fee ${fee} sats)` : ''}${tag}`;
+        // A payment is on record already (a fee-only one too): this only settles it. Everything else is logged here.
+        if (spend) spend.sent({ detail, usd, ...(txid && { txid }) });
+        else appendLog(o.account, { at: Date.now(), action: call === 'createAction' ? (sats ? 'send' : 'sign') : `brc100-${call}`, detail, usd, site: host, ...(txid && { txid }) });
         say(`${host} ${call}${a.description ? `: ${a.description}` : ''}${r?.txid ? ` → ${r.txid}` : ''}${tag}`);
       }
       send(res, 200, out ?? {}, origin);

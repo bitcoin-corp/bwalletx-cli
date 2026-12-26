@@ -467,11 +467,28 @@ program
     run(async (o: { account?: string; limit: string }) => {
       const rows = await act.log(o.account, Number(o.limit));
       print(rows, () =>
-        rows.map((e) => `${new Date(e.at).toISOString()}  ${e.action.padEnd(12)} ${e.detail}${e.usd ? `  [${usd(e.usd)}]` : ''}${e.rule ? `  (${e.rule})` : ''}${e.txid ? `  ${e.txid}` : ''}`).join('\n') || 'No activity',
+        rows.map((e) => `${new Date(e.at).toISOString()}  ${e.action.padEnd(12)} ${e.detail}${e.usd ? `  [${usd(e.usd)}]` : ''}${e.rule ? `  (${e.rule})` : ''}${e.txid ? `  ${e.txid}` : ''}${e.note ? `\n    ${e.note}` : ''}`).join('\n') || 'No activity',
       );
     }),
   );
 
+program
+  .command('unconfirmed')
+  .description("payments that may or may not have gone out: looks each one up on the network and says what to do. They count toward the limits until that is known")
+  .option('-a, --account <name>')
+  .option('--not-sent <id>', 'you are sure this one was never sent: stop counting it (owner PIN)')
+  .action(
+    run(async (o: { account?: string; notSent?: string }) => {
+      const u = await import('./unconfirmed.js');
+      if (o.notSent) {
+        const owner = await og.requireOwner(`take payment ${o.notSent} off the limits as never sent`);
+        const text = await u.markNotSent(o.account, o.notSent, owner);
+        return print({ id: o.notSent, text }, () => text);
+      }
+      const rows = await u.checkUnconfirmed(o.account);
+      print(rows, () => rows.map((r) => `${r.id}  ${new Date(r.at).toISOString()}  ${usd(r.usd)}  ${r.detail}${r.txid ? `\n    ${r.txid}` : ''}\n    ${r.text}`).join('\n') || 'Every payment is accounted for.');
+    }),
+  );
 program
   .command('sync')
   .description("fetch merkle proofs for the agent wallet's unproven txs (fixes \"Maximum BEEF depth exceeded\"); nothing is broadcast")
@@ -579,6 +596,7 @@ brc
       try {
         const r = await w.wallet.abortAction({ reference: txid }, 'bwalletx-cli');
         appendLog(name, { at: Date.now(), action: 'brc100-abort', detail: `aborted held action ${txid}`, usd: 0 });
+        if (r.aborted) (await import('./unconfirmed.js')).settleAborted(name, txid);
         print(r, () => `Aborted ${txid}: nothing was sent and its coins are back in the wallet.`);
       } finally {
         await w.close();

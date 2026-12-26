@@ -17,7 +17,8 @@ import { LockingScript, OP, Utils } from '@bsv/sdk';
 import { gateAction } from './gate.js';
 import { assertNothingUnsent } from './repair.js';
 import { bsvUsd } from './market.js';
-import { appendLog, withSpendLock } from './store.js';
+import { withSpendLock } from './store.js';
+import { payFromWallet } from './walletSend.js';
 import type { AgentWallet } from './brc100.js';
 
 export const STAMP_TAG = 'bwx.stamp/1';
@@ -72,20 +73,20 @@ export function stampWith(
     const g = gateAction(name, { kind: 'send', token: 'BSV', usd, to: 'stamp' });
     if (!g.ok) throw new Error(`Refused: ${g.reason}`);
     if (g.paper) throw new Error('Paper mode: nothing is signed');
-    const r = await w.wallet.createAction(
+    const label = basename(file);
+    const r = await payFromWallet(
+      name,
+      w,
       {
         description: 'bwalletx stamp',
         outputs: [{ lockingScript: stampScript(sha256).toHex(), satoshis: 0, outputDescription: 'file hash stamp' }],
-        options: { acceptDelayedBroadcast: false },
       },
-      'bwalletx-cli',
+      { usd, what: `stamp ${label}`, detail: (txid) => `stamp ${label} ${sha256} ${txid}` },
     );
-    if (!r.txid) throw new Error('The wallet returned no txid');
     await w.sendWaiting();
     if (o.relay) await o.relay(r).catch(() => undefined);
     const timestamp = (o.now?.() ?? new Date()).toISOString();
     const result: StampResult = { file: basename(file), sha256, txid: r.txid, account: name, timestamp };
-    appendLog(name, { at: Date.now(), action: 'send', detail: `stamp ${result.file} ${sha256} ${r.txid}`, usd });
     if (o.register) registerStamp(o.register, result);
     return result;
   });

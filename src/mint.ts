@@ -14,7 +14,8 @@ import { home } from './limits.js';
 import { assertMaySend } from './gate.js';
 import { bsvUsd } from './market.js';
 import { PhoneSession, type MintInfo } from './paired.js';
-import { appendLog, readConfig, resolveAccount } from './store.js';
+import { beginSpend, messageOf, phoneProvesNotSent } from './spend.js';
+import { readConfig, resolveAccount } from './store.js';
 
 /** Same numbers as the app (src/mobile/mint/mint.ts, src/mobile/pair/mintScope.ts). */
 export const MAX_MINT_BYTES = 10 * 1024 * 1024;
@@ -221,16 +222,25 @@ export async function runMint(items: Item[], o: RunOpts): Promise<Summary> {
         ? { uploadId: await upload(s, it, out), bytes: it.bytes }
         : { base64Content: contentOf(it).toString('base64') };
       assertMaySend(`"${it.title}"`, account.name); // a stop part way through a batch holds the rest
-      const r = await s.call<MintResult>(
-        'mint',
-        { ...content, contentType: it.contentType, name: it.title.trim(), description: o.description ?? '', collection },
-        MINT_TIMEOUT_MS,
-      );
+      const price = (estimateSats(it.bytes, q.satsPerKb, collection.kind === 'new').total / 1e8) * (q.bsvUsd || 0);
+      const spend = beginSpend(account.name, { action: 'mint', detail: `Minting "${it.title}" on the phone (about ${usd(price)})`, usd: price });
+      let r: MintResult;
+      try {
+        r = await s.call<MintResult>(
+          'mint',
+          { ...content, contentType: it.contentType, name: it.title.trim(), description: o.description ?? '', collection },
+          MINT_TIMEOUT_MS,
+        );
+      } catch (e) {
+        if (phoneProvesNotSent(e)) spend.notSent({ detail: `Mint "${it.title}": ${messageOf(e)} (nothing minted)` });
+        else spend.unknown({ detail: `Mint "${it.title}": ${messageOf(e)}; the phone may have minted it` });
+        throw e;
+      }
+      spend.sent({ detail: `Minted "${it.title}"`, usd: r.usd, txid: r.txid });
       if (r.collectionId && collection.kind === 'new') progress.collectionId = summary.collectionId = r.collectionId;
       const done: Done = { txid: r.txid, outpoint: r.outpoint, sats: r.sats, usd: r.usd, at: Date.now() };
       progress.minted[it.title.trim()] = done;
       if (o.progressPath) writeProgress(o.progressPath, progress);
-      appendLog(account.name, { at: done.at, action: 'mint', detail: `Minted "${it.title}"`, usd: r.usd, txid: r.txid });
       summary.minted.push({ title: it.title, ...done });
       summary.totalSats += r.sats;
       summary.totalUsd += r.usd;

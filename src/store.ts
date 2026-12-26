@@ -7,10 +7,11 @@
  *   log/<name>.jsonl               activity log, one JSON entry per line (oldest first)
  *   STOP                           kill switch: while it exists every spending action is refused
  */
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, fsyncSync, openSync, readSync, writeSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { home } from './limits.js';
 import { breakSealForStop, ownerForcesStop } from './owner.js';
+import { foldSpends } from './spendLog.js';
 import type { AgentLogEntry, Loaded, PaperBook } from './strategy.js';
 import { PAPER_START_USD } from './strategy.js';
 
@@ -99,10 +100,20 @@ export const updateAccount = (name: string, patch: Partial<AccountConfig>) => {
 const logFile = (name: string) => p('log', `${safe(name)}.jsonl`);
 export const appendLog = (name: string, e: AgentLogEntry) => {
   ensure(p('log'));
-  appendFileSync(logFile(name), JSON.stringify(e) + '\n', { mode: 0o600 });
+  const fd = openSync(logFile(name), 'a+', 0o600);
+  try {
+    // A process killed while writing leaves half a line: start a new one, so this entry isn't lost with it.
+    const { size } = fstatSync(fd);
+    const last = Buffer.alloc(1);
+    const torn = size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10;
+    writeSync(fd, `${torn ? '\n' : ''}${JSON.stringify(e)}\n`);
+    if (e.spend) fsyncSync(fd); // a payment must be on disk before it goes out
+  } finally {
+    closeSync(fd);
+  }
 };
 /**
- * Entries oldest first. No log yet = no entries; a log that is there but can't be read throws, so the daily cap and
+ * Entries oldest first, one per payment (spendLog.ts foldSpends). No log yet = no entries; a log that is there but can't be read throws, so the daily cap and
  * rate limit never read an unreadable log as "nothing spent today" (fails closed).
  */
 export const readLog = (name: string): AgentLogEntry[] => {
@@ -113,7 +124,7 @@ export const readLog = (name: string): AgentLogEntry[] => {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw new Error(`Can't read the activity log for ${name}: ${(e as Error).message}`);
   }
-  return text
+  const raw = text
     .split('\n')
     .filter(Boolean)
     .flatMap((l) => {
@@ -123,6 +134,7 @@ export const readLog = (name: string): AgentLogEntry[] => {
         return [];
       }
     });
+  return foldSpends(raw);
 };
 
 // ---- strategy + paper ----

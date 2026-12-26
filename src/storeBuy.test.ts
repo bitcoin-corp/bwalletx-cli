@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { P2PKH, PrivateKey, ProtoWallet, Utils, type WalletInterface } from '@bsv/sdk';
 import { StoppedBeforeSending } from './gate';
+import { foldSpends } from './spendLog';
 import { spentToday, type AgentLogEntry } from './strategy';
 import { buy, checkQuote, PENDING_REPEATS_MS, setStoreDeps, signRequest, signedMessage, SIGN_KEY_ID, SIGN_PROTOCOL, type Quote, type StoreDeps } from './storeBuy';
 
@@ -94,7 +95,9 @@ const rig = (opts: RigOpts = {}) => {
     now: () => NOW,
     sleep: async (ms) => void sleeps.push(ms),
   });
-  return { calls, createAction, abortAction, logs, sleeps, identityKey: priv.toPublicKey().toString() };
+  /** The log as it reads back: one entry per payment. */
+  const entries = () => foldSpends(logs as AgentLogEntry[]);
+  return { calls, createAction, abortAction, logs, entries, sleeps, identityKey: priv.toPublicKey().toString() };
 };
 
 describe('checkQuote', () => {
@@ -147,22 +150,23 @@ describe('buy', () => {
     expect(r.calls[1].body).toMatchObject({ rawtx: '010203', fields: { product: 'theme', quote_id: 'a'.repeat(32), txid: 'bb'.repeat(32), intent: '1' } });
     expect((r.calls[2].body.fields as Record<string, string>).intent).toBeUndefined();
     expect(r.abortAction).not.toHaveBeenCalled();
-    expect(r.logs).toHaveLength(1);
+    expect(r.entries()).toHaveLength(1);
+    expect(r.entries()[0]).toMatchObject({ action: 'buy', state: 'sent', usd: 1 });
   });
 
   test('paid but the claim is refused: the money counts toward the daily cap', async () => {
     const r = rig({ claimStatus: 402 });
     const out = await buy({ product: 'theme', fields: { pack: 'vexvoid' }, maxUsd: 2 });
     expect(out).toMatchObject({ ok: false, txid: 'bb'.repeat(32) });
-    expect(r.logs).toHaveLength(1);
-    expect(spentToday(r.logs as AgentLogEntry[], NOW)).toBe(1);
+    expect(r.entries()).toHaveLength(1);
+    expect(spentToday(r.entries(), NOW)).toBe(1);
   });
 
   test('not sent, or refused by the network: nothing counts', async () => {
     for (const o of [{ intentStatus: 402 }, { send: 'failed' }]) {
       const r = rig(o);
       await buy({ product: 'theme', maxUsd: 2 }).catch(() => null);
-      expect(spentToday(r.logs as AgentLogEntry[], NOW)).toBe(0);
+      expect(spentToday(r.entries(), NOW)).toBe(0);
     }
   });
 

@@ -5,12 +5,15 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import type { Server } from 'node:http';
 import { hasTokenOutputs, localBackend, serve } from './brc100';
+import { withdrawFrom } from './brc100Actions';
+import { stampWith } from './stamp';
+import { spentToday } from './strategy';
 import { issueToken } from './servePairing';
 import { appendLog, readLog, setAllStopped, writeConfig } from './store';
 
@@ -72,7 +75,8 @@ async function setup(origins = ['a.example', 'b.example'], { mode, ...opts }: Re
   await active.migrate('scope', kd.identityKey);
   await active.makeAvailable();
   await storage.addWalletStorageProvider(active);
-  const wallet = new toolbox.Wallet({ chain: 'main', keyDeriver: kd, storage, services: services(), ...(mode ? { actionBatchMode: mode } : {}) });
+  const net = services() as Record<string, any>;
+  const wallet = new toolbox.Wallet({ chain: 'main', keyDeriver: kd, storage, services: net, ...(mode ? { actionBatchMode: mode } : {}) });
   const pre = Utils.toBase64(Utils.toArray('prefix01', 'utf8'));
   const suf = Utils.toBase64(Utils.toArray('suffix01', 'utf8'));
   const sender = PrivateKey.fromRandom().toPublicKey().toString();
@@ -97,7 +101,7 @@ async function setup(origins = ['a.example', 'b.example'], { mode, ...opts }: Re
     return { status: r.status, body: (await r.json()) as Record<string, any> };
   };
   const balance = async () => ((await wallet.listOutputs({ basket: 'default', limit: 1000 })).outputs as { satoshis: number }[]).reduce((t, x) => t + x.satoshis, 0);
-  return { post, calls, wallet, fund, token, balance, account, remit, lock };
+  return { post, calls, net, wallet, fund, token, balance, account, remit, lock };
 }
 /** A record the site keeps in its own basket. */
 const record = (o: Record<string, unknown> = {}) => ({ description: 'save a record', labels: ['notes'], outputs: [{ lockingScript: addr(), satoshis: 1, outputDescription: 'a record', basket: 'notes', ...o }] });
@@ -231,6 +235,46 @@ describe('reading', () => {
     const s = await setup(['a.example'], { allowTokenTransfers: true });
     expect((await s.post('listOutputs', { basket: 'bsv21' })).body.totalOutputs).toBe(1);
     expect((await s.post('listOutputs', { basket: 'default' })).status).toBe(400);
+  });
+});
+
+describe("the CLI's own withdraw and stamp, on a real wallet", () => {
+  const spent = (account: string) => spentToday(readLog(account));
+  const go = (s: Awaited<ReturnType<typeof setup>>) => withdrawFrom(s.account, { wallet: s.wallet, sendWaiting: async () => undefined } as never, { amount: 1, address: PrivateKey.fromRandom().toAddress(), have: 20_000_000, rate: 50 });
+
+  it('sent once, recorded once', async () => {
+    const s = await setup();
+    const post = s.net.postBeef;
+    const sent: string[][] = [];
+    s.net.postBeef = async (b: unknown, t: string[]) => (sent.push(t), post(b, t));
+    const before = await s.balance();
+    const r = await go(s);
+    expect(sent).toEqual([[r.txid]]);
+    expect(await s.balance()).toBeLessThan(before - 2_000_000 + 1);
+    expect(readLog(s.account)).toHaveLength(1);
+    expect(readLog(s.account)[0]).toMatchObject({ state: 'sent', txid: r.txid, usd: 1 });
+    const file = join(dir, 'receipt.txt');
+    writeFileSync(file, 'a receipt');
+    const st = await stampWith(s.account, { wallet: s.wallet, sendWaiting: async () => undefined } as never, file, { rate: 50 });
+    expect(readLog(s.account).at(-1)).toMatchObject({ state: 'sent', txid: st.txid });
+  });
+
+  it('the network refuses it: not sent, nothing counts, the coins are back', async () => {
+    const s = await setup();
+    s.net.postBeef = async (_b: unknown, t: string[]) => [{ name: 'mock', status: 'error', txidResults: t.map((txid) => ({ txid, status: 'error' })) }];
+    const before = await s.balance();
+    await expect(go(s)).rejects.toThrow(/Not sent/);
+    expect(spent(s.account)).toBe(0);
+    expect(await s.balance()).toBe(before);
+  });
+
+  it('the network step breaks part way: it stays counted', async () => {
+    const s = await setup();
+    s.net.postBeef = async () => {
+      throw new Error('socket hang up');
+    };
+    await go(s).catch(() => undefined);
+    expect(spent(s.account)).toBe(1);
   });
 });
 

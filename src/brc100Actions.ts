@@ -1,7 +1,8 @@
 /** BRC-100 wallet operations shared by the CLI (`bwalletx brc100 …`) and the MCP server. */
 import { P2PKH, PrivateKey } from '@bsv/sdk';
 import { unlock } from './actions.js';
-import { assertMaySend, gateAction, preBroadcastCheck } from './gate.js';
+import { assertMaySend, gateAction } from './gate.js';
+import { payFromWallet } from './walletSend.js';
 import { bsvUsd } from './market.js';
 import { isPaired, readPairing } from './paired.js';
 import { appendLog, readConfig, resolveAccount, withSpendLock } from './store.js';
@@ -85,15 +86,15 @@ async function withdrawLocked(
   const g = gateAction(name, { kind: 'send', token: 'BSV', usd, to: o.address });
   if (!g.ok) throw new Error(`Refused: ${g.reason}`);
   if (g.paper) throw new Error('Paper mode: nothing is signed');
-  // createAction with acceptDelayedBroadcast:false signs AND broadcasts: STOP, the stop flag and the cap are read again.
-  preBroadcastCheck(name, usd, `withdraw to ${o.address}`);
-  const r = await w.wallet.createAction(
-    { description: 'bwalletx withdraw', outputs: [{ lockingScript: new P2PKH().lock(o.address).toHex(), satoshis: sats, outputDescription: 'withdraw' }], options: { acceptDelayedBroadcast: false } },
-    'bwalletx-cli',
+  // Built unsent, then checked again (STOP, the stop flag, the cap) and put on record, and only then sent.
+  const r = await payFromWallet(
+    name,
+    w,
+    { description: 'bwalletx withdraw', outputs: [{ lockingScript: new P2PKH().lock(o.address).toHex(), satoshis: sats, outputDescription: 'withdraw' }] },
+    { usd, what: `withdraw to ${o.address}`, detail: (txid) => `BRC-100 withdraw ${sats} sats to ${o.address} ${txid}` },
   );
   await w.sendWaiting();
   if (o.relay) await o.relay(r).catch(() => undefined);
-  appendLog(name, { at: Date.now(), action: 'send', detail: `BRC-100 withdraw ${sats} sats to ${o.address} ${r.txid ?? ''}`, usd });
   return { txid: r.txid, sats };
 }
 

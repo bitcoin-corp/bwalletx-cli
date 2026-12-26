@@ -19,6 +19,11 @@
 - **`record on`**: changing whose key records are sealed to needs the owner PIN.
 - **MCP mints** refuse hard links and send only the file that was checked.
 - **Paymail**: only https hosts on public addresses are contacted.
+- **A payment counts toward the caps from before it is sent**, in every command that pays, `serve` and phone payments
+  included. It is taken off only when it is certain that nothing went out, so a crash or a lost answer never hides one.
+  New command `bwalletx unconfirmed` lists payments that may or may not have gone out, looks each one up on the network
+  and says what to do; `--not-sent <id>` (owner PIN) takes one off. The activity log has a line before and a line after
+  each payment.
 - Updated the outside packages with known problems (`ws`, `zod` and the ones behind them). Nothing else changed.
 
 ## 0.10.0

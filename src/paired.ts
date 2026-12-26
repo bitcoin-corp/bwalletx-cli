@@ -294,6 +294,15 @@ function round(name: string, mode: 'agent' | 'brc100', out: (s: string) => void,
  */
 export const MIN_REQUEST_GAP_MS = 2_200;
 
+/** Mark a failure as one before the phone was asked anything, so nothing can have been paid (spend.ts). */
+const notAsked = async <T>(fn: () => Promise<T>): Promise<T> => {
+  try {
+    return await fn();
+  } catch (e) {
+    throw Object.assign(e instanceof Error ? e : new Error(String(e)), { notAsked: true });
+  }
+};
+
 /** Phone requests that make it sign and send: refused while stopped. Reads, uploads and paper strategies are not. */
 const movesMoney = (action: string, params: unknown) =>
   ['send', 'buy', 'mint'].includes(action) || (action === 'brc100' && ['createAction', 'signAction'].includes(String((params as { method?: unknown } | null)?.method)));
@@ -313,7 +322,7 @@ export class PhoneSession {
 
   static async open(name: string): Promise<PhoneSession> {
     const s = new PhoneSession(name);
-    await s.connect();
+    await notAsked(() => s.connect());
     return s;
   }
 
@@ -379,7 +388,7 @@ export class PhoneSession {
   }
 
   async call<T = unknown>(action: string, params: unknown = {}, timeoutMs = CALL_TIMEOUT_MS): Promise<T> {
-    if (this.closed) throw new Error('Session closed');
+    if (this.closed) throw Object.assign(new Error('Session closed'), { notAsked: true });
     const wait = this.lastSend + MIN_REQUEST_GAP_MS - Date.now();
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     // Last thing before it goes: this request may have waited behind others, and a stop can land meanwhile.

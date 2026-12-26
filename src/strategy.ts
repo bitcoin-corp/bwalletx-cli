@@ -15,6 +15,7 @@ export type AgentAccount = {
   createdAt: number;
 };
 
+import type { SpendPatch, SpendState } from './spendLog.js';
 export type AgentLogEntry = {
   at: number;
   /** What the agent did: 'send', 'buy', 'sell', 'list', 'mint', 'sweep', 'fund', 'stop', 'resume'… */
@@ -25,6 +26,11 @@ export type AgentLogEntry = {
   txid?: string;
   /** `serve` only: the site (host) that asked for it. What a site made decides what it may read (siteScope.ts). */
   site?: string;
+  /** A payment written before it was sent (spendLog.ts): its id, and where it stands. */
+  spend?: string;
+  state?: SpendState;
+  /** On a line that settles payment `spend`: what to change on it. Never seen after reading (store.ts readLog folds it). */
+  settle?: SpendPatch & { state: SpendState };
   /** Which strategy rule caused it, once strategies exist (§3). */
   rule?: string;
 };

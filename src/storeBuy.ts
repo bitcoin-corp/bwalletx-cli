@@ -17,7 +17,9 @@
 import { Utils, type CreateActionArgs, type WalletInterface } from '@bsv/sdk';
 import { gateAction, preBroadcastCheck, StoppedBeforeSending } from './gate.js';
 import { bsvUsd } from './market.js';
-import { allStopped, appendLog, withSpendLock } from './store.js';
+import { beginSpend, messageOf } from './spend.js';
+import { allStopped, appendLog, readLog, withSpendLock } from './store.js';
+import { verdictFor } from './walletSend.js';
 import { dryRunWallet, summariseArgs, type BuiltTx } from './sell.js';
 import type { ActionRequest, AgentLogEntry } from './strategy.js';
 
@@ -51,7 +53,7 @@ export type StoreDeps = {
   gate: (name: string, a: ActionRequest) => { ok: true; paper: boolean } | { ok: false; reason: string };
   stopped: () => boolean;
   /** The last check right before the payment is broadcast (gate.ts preBroadcastCheck): throws to refuse. */
-  recheck: (name: string, usd: number, what: string) => void;
+  recheck: (name: string, usd: number, what: string, txid: string) => void;
   /** The account's spend lock (store.ts withSpendLock), shared with send / buy / serve across processes. */
   lock: <T>(name: string, fn: () => Promise<T>) => Promise<T>;
   log: (name: string, e: AgentLogEntry) => void;
@@ -72,7 +74,7 @@ const defaultDeps = (): StoreDeps => ({
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   gate: (name, a) => gateAction(name, a),
   stopped: allStopped,
-  recheck: preBroadcastCheck,
+  recheck: (name, usd, what, txid) => preBroadcastCheck(name, usd, what, Date.now(), txid),
   lock: (name, fn) => withSpendLock(name, fn),
   log: appendLog,
   now: () => Date.now(),
@@ -182,18 +184,13 @@ export const PENDING_REPEATS_MS = [5_000, 10_000, 15_000];
  * network answered no for this txid; anything unclear is 'unknown' and the payment is kept.
  */
 async function sendOwnPayment(w: WalletInterface, txid: string): Promise<'sent' | 'refused' | 'unknown' | { stopped: string }> {
-  const refused = new Set(['failed', 'invalidTx', 'doubleSpend']);
-  const verdict = (rows: unknown): string | undefined =>
-    Array.isArray(rows) ? (rows as { txid?: string; status?: string }[]).find((x) => x?.txid === txid)?.status : undefined;
   try {
     const r = await w.createAction({ description: 'bWalletX Store payment', options: { sendWith: [txid], acceptDelayedBroadcast: false } });
-    const st = verdict(r.sendWithResults);
-    return st === undefined ? 'unknown' : refused.has(st) ? 'refused' : 'sent';
+    const v = verdictFor(txid, r);
+    return v === undefined ? 'unknown' : v === 'refused' ? 'refused' : 'sent';
   } catch (e) {
     if (e instanceof StoppedBeforeSending) return { stopped: e.message };
-    const x = e as { sendWithResults?: unknown; reviewActionResults?: unknown };
-    const st = verdict(x?.sendWithResults) ?? verdict(x?.reviewActionResults);
-    return st !== undefined && refused.has(st) ? 'refused' : 'unknown';
+    return verdictFor(txid, e) === 'refused' ? 'refused' : 'unknown';
   }
 }
 
@@ -258,26 +255,30 @@ async function paidBuy(d: StoreDeps, acct: StoreAccount, o: BuyOpts, q: Quote, a
       ...(await signRequest(acct.wallet, 'agent-buy-claim', { product: o.product, quote_id: q.quote_id, txid, ...(intent ? { intent: '1' } : {}) }, d.now())),
       rawtx,
     });
-    /** `usd`: what left the wallet. 0 when nothing was sent; the full price once it was, so it counts toward the caps. */
-    const failed = (detail: string, usd = 0) => d.log(acct.name, { at: d.now(), action: 'failed', detail: `Store buy ${o.product}: ${detail}`, usd, txid });
+    // On record before the Store sees the signed payment (it gets it with the intent), so it counts from here on, also if
+    // this process stops before the end.
+    const spend = beginSpend(acct.name, { action: 'buy', detail: `Buying ${label} quote ${q.quote_id}`, usd: q.usd, txid }, { append: d.log, read: readLog, now: d.now });
+    const failed = (detail: string) => ({ action: 'failed', detail: `Store buy ${o.product}: ${detail}` });
 
     // 1. Intent: the Store checks the payment and records its txid. Nothing is posted, so a refusal releases it.
     try {
       await callStatus(d, 'buy', await claimBody(true));
     } catch (e) {
       await acct.wallet.abortAction({ reference: txid }).catch(() => null);
-      failed(`not sent, released: ${e instanceof Error ? e.message : String(e)}`);
+      // A plain no is a no. No clear answer (a timeout, a 5xx) leaves the Store holding a signed payment: keep counting it.
+      if (e instanceof StoreError && e.status >= 400 && e.status < 500) spend.notSent(failed(`not sent, released: ${messageOf(e)}`));
+      else spend.unknown(failed(`the Store gave no clear answer (${messageOf(e)}); released here, but it had the signed payment`));
       throw e;
     }
 
     // Last check before anything is broadcast: the intent took a network round trip. STOP, the stop flag and the cap
     // are read again; a refusal releases the payment (nothing was posted yet).
     try {
-      d.recheck(acct.name, q.usd, `Store buy ${o.product}`);
+      d.recheck(acct.name, q.usd, `Store buy ${o.product}`, txid);
     } catch (e) {
       await acct.wallet.abortAction({ reference: txid }).catch(() => null);
+      spend.notSent(failed(`not sent, released: ${messageOf(e)}`));
       if (e instanceof StoppedBeforeSending) return { ok: false, text: e.message, quote: q };
-      failed(`not sent, released: ${e instanceof Error ? e.message : String(e)}`);
       throw e;
     }
 
@@ -285,13 +286,16 @@ async function paidBuy(d: StoreDeps, acct: StoreAccount, o: BuyOpts, q: Quote, a
     const sent = await sendOwnPayment(acct.wallet, txid);
     if (typeof sent === 'object') {
       await acct.wallet.abortAction({ reference: txid }).catch(() => null);
-      failed(`not sent, released: ${sent.stopped}`);
+      spend.notSent(failed(`not sent, released: ${sent.stopped}`));
       return { ok: false, text: sent.stopped, quote: q };
     }
     if (sent === 'refused') {
-      failed('the network refused the payment');
+      spend.notSent(failed('the network refused the payment'));
       return { ok: false, text: `Not bought: the network refused the payment for ${label}. Nothing was paid.`, txid, quote: q };
     }
+
+    // Our wallet's own word on whether it went out: without one the payment stays unconfirmed (and counted).
+    const settleOut = sent === 'sent' ? spend.sent : spend.unknown;
 
     // 3. Claim. From here the payment is out: never released, whatever the answer.
     let claim: { status: number; body: Record<string, unknown> } | undefined;
@@ -309,11 +313,11 @@ async function paidBuy(d: StoreDeps, acct: StoreAccount, o: BuyOpts, q: Quote, a
     }
     if (claim?.status === 200) {
       const text = `Bought ${label}`;
-      d.log(acct.name, { at: d.now(), action: 'buy', detail: `${text} quote ${q.quote_id}`, usd: q.usd, txid });
+      spend.sent({ detail: `${text} quote ${q.quote_id}` });
       return { ok: true, text, txid, quote: q, result: claim.body };
     }
     if (lastError instanceof StoreError && lastError.status >= 400 && lastError.status < 500) {
-      failed(`sent, but the Store refused the claim: ${lastError.message}`, q.usd);
+      settleOut(failed(`sent, but the Store refused the claim: ${lastError.message}`));
       return {
         ok: false,
         text: `The payment for ${label} was sent, but the Store refused the claim (${lastError.code}). It is not released; email support@bwalletx.com with the txid.`,
@@ -322,7 +326,7 @@ async function paidBuy(d: StoreDeps, acct: StoreAccount, o: BuyOpts, q: Quote, a
       };
     }
     const why = lastError instanceof Error ? ` (${lastError.message})` : '';
-    d.log(acct.name, { at: d.now(), action: 'buy', detail: `Pending, not bought yet: ${label} quote ${q.quote_id}${why}`, usd: q.usd, txid });
+    settleOut({ detail: `Pending, not bought yet: ${label} quote ${q.quote_id}${why}` });
     return {
       ok: true,
       pending: true,
