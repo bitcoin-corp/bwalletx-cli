@@ -768,7 +768,9 @@ rec
   .option('--plugin', 'you installed the bRecordX Claude Code plugin: only set the key, leave settings.json alone')
   .action(
     run(async (o: { to?: string; account?: string; plugin?: boolean; for?: string; all?: boolean }) => {
-      const r = (await import('./record/actions.js')).recordOn(o);
+      const ra = await import('./record/actions.js');
+      const session = ra.recordKeyNeedsOwner(o) ? await og.requireOwner('choose whose key your work records are sealed to') : undefined;
+      const r = ra.recordOn(o, session);
       print(r, () =>
         [
           `Recording ${r.tools.map((t) => t.tool).join(', ')}. Every turn is sealed to ${short(r.owner)} and saved in ${r.folder}`,
