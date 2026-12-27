@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.0
 
 - **Stop holds everything that can send.** `repair`, `brc100 fund`, mints on a paired phone and an account's own stop
   flag are covered too: one check sits at the last step of every sending path. While stopped, `repair` still tidies the
