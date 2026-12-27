@@ -1,13 +1,30 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 let dir = '';
+const REPO = resolve('.');
+const DIST = join(REPO, 'node_modules', '.cache', 'bwx-lock-test');
+/** Takes the lock at the given moment and writes when it is in and out. */
+const CHILD = `
+import { appendFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const { withSpendLock } = await import(pathToFileURL(process.env.STORE).href);
+while (Date.now() < Number(process.argv[1])) {}
+await withSpendLock('race', async () => {
+  appendFileSync(process.env.OUT, 'in\\n');
+  await new Promise((r) => setTimeout(r, 30));
+  appendFileSync(process.env.OUT, 'out\\n');
+});
+process.exit(0);
+`;
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'bwx-lock-'));
   process.env.BWALLETX_HOME = dir;
-});
+  execFileSync(join(REPO, 'node_modules', '.bin', 'tsc'), ['-p', REPO, '--outDir', DIST, '--declaration', 'false']);
+}, 120_000);
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe('withSpendLock', () => {
@@ -76,4 +93,21 @@ describe('withSpendLock', () => {
     await p1;
     expect(most).toBe(1);
   }, 10_000);
+
+  it('a dead lock found by several processes at the same moment is taken over by one of them', async () => {
+    const out = join(dir, 'race.txt');
+    for (let round = 0; round < 6; round++) {
+      const held = join(dir, 'locks', 'race.spend');
+      rmSync(held, { recursive: true, force: true });
+      mkdirSync(held, { recursive: true });
+      writeFileSync(join(held, 'pid'), '999999');
+      writeFileSync(out, '');
+      const at = Date.now() + 700;
+      await Promise.all(
+        Array.from({ length: 4 }, () => new Promise<void>((done, fail) => spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', CHILD, String(at)], { env: { ...process.env, BWALLETX_HOME: dir, OUT: out, STORE: join(DIST, 'store.js') }, stdio: 'inherit' }).on('exit', (c) => (c ? fail(new Error(`exit ${c}`)) : done())))),
+      );
+      const lines = readFileSync(out, 'utf8').trim().split('\n');
+      expect(lines).toEqual(Array(4).fill(['in', 'out']).flat());
+    }
+     }, 60_000);
 });

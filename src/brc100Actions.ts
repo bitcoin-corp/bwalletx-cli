@@ -1,7 +1,8 @@
 /** BRC-100 wallet operations shared by the CLI (`bwalletx brc100 …`) and the MCP server. */
 import { P2PKH, PrivateKey } from '@bsv/sdk';
 import { unlock } from './actions.js';
-import { gateAction, preBroadcastCheck } from './gate.js';
+import { assertMaySend, gateAction } from './gate.js';
+import { payFromWallet } from './walletSend.js';
 import { bsvUsd } from './market.js';
 import { isPaired, readPairing } from './paired.js';
 import { appendLog, readConfig, resolveAccount, withSpendLock } from './store.js';
@@ -22,17 +23,18 @@ export async function brc100Account(name?: string, shared = false) {
   const b = await import('./brc100.js');
   // Default: the CLI's own wallet. `shared` opens the account's 1Sat Storage wallet, which only stays in step
   // with the app if the app uses that remote as the account's active storage (it normally doesn't).
-  return { name: n, keys, b, w: shared ? await b.openSharedWallet(keys) : await b.openWallet(n, keys) };
+  return { name: n, keys, b, w: shared ? await b.openSharedWallet(keys, undefined, n) : await b.openWallet(n, keys) };
 }
 
 /** Move the account's own pay-address / app-receive BSV into its own BRC-100 wallet. Nothing leaves the account. */
 export async function brc100Fund(account?: string, shared = false) {
+  assertMaySend('brc100 fund', accountName(account));
   const { name, keys, b, w } = await brc100Account(account, shared);
   try {
     const r = await b.fundFromPayAddress(w, keys);
     appendLog(name, { at: Date.now(), action: 'brc100-fund', detail: `Moved ${r.moved} coins (${r.sats} sats) into the BRC-100 wallet`, usd: 0 });
     // The toolbox's broadcast can fail quietly (2 Nov 2026: TAAL 401, a timeout): hand anything still unsent to ARC now.
-    const repaired = w.db ? await (await import('./repair.js')).repairWallet(w.db) : undefined;
+    const repaired = w.db ? await (await import('./repair.js')).repairWallet(w.db, { account: name }) : undefined;
     return { name, payAddress: w.payAddress, result: r, ...(repaired && { broadcast: repaired.rebroadcast }) };
   } finally {
     await w.close();
@@ -84,15 +86,15 @@ async function withdrawLocked(
   const g = gateAction(name, { kind: 'send', token: 'BSV', usd, to: o.address });
   if (!g.ok) throw new Error(`Refused: ${g.reason}`);
   if (g.paper) throw new Error('Paper mode: nothing is signed');
-  // createAction with acceptDelayedBroadcast:false signs AND broadcasts: STOP, the stop flag and the cap are read again.
-  preBroadcastCheck(name, usd, `withdraw to ${o.address}`);
-  const r = await w.wallet.createAction(
-    { description: 'bwalletx withdraw', outputs: [{ lockingScript: new P2PKH().lock(o.address).toHex(), satoshis: sats, outputDescription: 'withdraw' }], options: { acceptDelayedBroadcast: false } },
-    'bwalletx-cli',
+  // Built unsent, then checked again (STOP, the stop flag, the cap) and put on record, and only then sent.
+  const r = await payFromWallet(
+    name,
+    w,
+    { description: 'bwalletx withdraw', outputs: [{ lockingScript: new P2PKH().lock(o.address).toHex(), satoshis: sats, outputDescription: 'withdraw' }] },
+    { usd, what: `withdraw to ${o.address}`, detail: (txid) => `BRC-100 withdraw ${sats} sats to ${o.address} ${txid}` },
   );
   await w.sendWaiting();
   if (o.relay) await o.relay(r).catch(() => undefined);
-  appendLog(name, { at: Date.now(), action: 'send', detail: `BRC-100 withdraw ${sats} sats to ${o.address} ${r.txid ?? ''}`, usd });
   return { txid: r.txid, sats };
 }
 
@@ -146,7 +148,7 @@ export async function brc100Repair(account?: string) {
   try {
     if (!w.db) throw new Error('This wallet has no local storage to repair');
     const { repairWallet } = await import('./repair.js');
-    const report = await repairWallet(w.db);
+    const report = await repairWallet(w.db, { account: name });
     appendLog(name, {
       at: Date.now(),
       action: 'repair',

@@ -9,6 +9,10 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { OrdLockV2 } from '@1sat/templates';
 import { P2PKH, PrivateKey, Transaction } from '@bsv/sdk';
+import { viaFetch } from '../test/viaFetch';
+import { setPublicTransport } from './publicFetch.js';
+
+setPublicTransport(viaFetch); // the fake paymail host below is a stubbed fetch
 
 const ROOT = mkdtempSync(join(tmpdir(), 'bwx-stopclosed-'));
 let n = 0;
@@ -238,7 +242,8 @@ describe('buy-listing runs under the spend lock', () => {
     });
     const rs = await Promise.all([buyListing({ outpoint: `${a.id('hex')}_0` }), buyListing({ outpoint: `${b.id('hex')}_0` })]);
     expect(rs.map((r) => r.ok)).toEqual([true, true]);
-    expect(events).toEqual(['gate', 'check', 'sign', 'sent', 'log', 'gate', 'check', 'sign', 'sent', 'log']);
+    // Each is logged twice: before it is sent (so it counts whatever happens next) and after, to settle it.
+    expect(events).toEqual(['gate', 'check', 'log', 'sign', 'sent', 'log', 'gate', 'check', 'log', 'sign', 'sent', 'log']);
   });
 });
 

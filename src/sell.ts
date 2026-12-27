@@ -42,8 +42,10 @@ import { MARKET_FEE_ADDRESS, MARKET_FEE_RATE, marketFeeSats } from './buy.js';
 import { assertNotDirectoryOnly, isDirectoryOnly, notOffered } from './directoryOnly.js';
 import { agentListCheck, gateAction, preBroadcastCheck } from './gate.js';
 import { bsvUsd, outpointUnspent, overlayFee } from './market.js';
-import { allStopped, appendLog, home, readJsonFile, withSpendLock, writeJsonFile } from './store.js';
+import { allStopped, appendLog, home, readJsonFile, withSpendLock, writeJsonFile, readLog } from './store.js';
 import { rawTx } from './wallet.js';
+import { beginSpend, messageOf, type SpendEntry } from './spend.js';
+import { watchSends } from './walletSend.js';
 import type { AgentLogEntry, ActionRequest } from './strategy.js';
 
 // ---------------------------------------------------------------- pure helpers
@@ -163,6 +165,7 @@ export type SellDeps = {
   preBroadcast: (name: string, usd: number, what: string) => void;
   /** One spend at a time per account (store.ts withSpendLock), as send/buy do, so parallel calls can't all pass the cap. */
   lock: <T>(name: string, fn: () => Promise<T>) => Promise<T>;
+  /** Where the account's activity goes (store.ts appendLog). Payments are written before they are sent (spend.ts). */
   log: (name: string, e: AgentLogEntry) => void;
   records: { load: (name: string) => TokenRecord[]; save: (name: string, r: TokenRecord[]) => void };
   actions: {
@@ -340,6 +343,32 @@ const stoppedBeforeSending = (d: SellDeps, name: string, usd: number, what: stri
   }
 };
 
+/** The account with its wallet watched, so a failure can be told apart: nothing sent yet, or maybe sent. */
+const watched = (opened: SellAccount) => {
+  const { wallet, seen } = watchSends(opened.ctx.wallet);
+  return { acct: { ...opened, ctx: { ...opened.ctx, wallet } }, seen };
+};
+
+/**
+ * Run a live action with its record written first. It is settled as not sent only when the wallet was never asked to
+ * send (or proved it didn't); a failure after that keeps counting.
+ */
+async function recorded(d: SellDeps, name: string, seen: { maybe: boolean; txid?: string }, e: SpendEntry, what: string, run: () => Promise<{ res: Res }>) {
+  const spend = beginSpend(name, e, { append: d.log, read: readLog });
+  try {
+    const { res } = await run();
+    return { res, txid: txidFromResult(res, what), spend };
+  } catch (err) {
+    const detail = `${e.detail}: ${messageOf(err)}`;
+    if (!seen.maybe) {
+      spend.notSent({ action: 'failed', detail: `${detail} (nothing sent)` });
+      throw err;
+    }
+    spend.unknown({ action: 'failed', detail: `${detail} (it may have gone out)`, ...(seen.txid && { txid: seen.txid }) });
+    throw new Error(`${messageOf(err)}. It may have gone out all the same${e.usd > 0 ? ', so it counts toward your limits' : ''}. Check before trying again: bwalletx unconfirmed`);
+  }
+}
+
 // ---------------------------------------------------------------- list
 
 export type ListOpts = {
@@ -359,7 +388,7 @@ export async function listForSale(o: ListOpts): Promise<SellResult> {
   const op = parseOutpoint(o.outpoint);
   if (!(Number.isInteger(o.priceSats) && o.priceSats >= 1)) throw new Error('--price is a whole number of sats, at least 1');
   if (!o.dryRun && d.stopped()) return { ok: false, text: 'Refused: all agents are stopped (bwalletx resume)' };
-  const acct = await d.open(o.account);
+  const { acct, seen } = watched(await d.open(o.account));
   try {
     // Live: one spend at a time per account (as send and buy do), so parallel calls can't all pass the cap.
     const body = async (): Promise<SellResult> => {
@@ -422,8 +451,7 @@ export async function listForSale(o: ListOpts): Promise<SellResult> {
       // The confirm prompt may have waited: STOP, the stop flag and the rate limit are read again before signing.
       const stopped = stoppedBeforeSending(d, acct.name, 0, `list ${what}`);
       if (stopped) return { ok: false, text: stopped };
-      const { res } = await run();
-      const txid = txidFromResult(res, 'Listing');
+      const { res, txid, spend } = await recorded(d, acct.name, seen, { action: 'list', detail: `Listing ${what} for ${priceText}`, usd: 0 }, 'Listing', run);
       await acct.sendWaiting();
       let outpoint = `${txid}_0`;
       if (record) {
@@ -432,7 +460,7 @@ export async function listForSale(o: ListOpts): Promise<SellResult> {
         d.records.save(acct.name, [{ ...record, outpoint, createdAt: Date.now() }, ...d.records.load(acct.name).filter((r) => !sameOutpoint(r.outpoint, outpoint))]);
       }
       const text = `Listed ${what} for ${priceText}: ${outpoint}`;
-      d.log(acct.name, { at: Date.now(), action: 'list', detail: text, usd: 0, txid });
+      spend.sent({ detail: text, txid });
       return { ok: true, text, txid, outpoint };
     };
     return o.dryRun ? await body() : await d.lock(acct.name, body);
@@ -465,7 +493,7 @@ export async function unlist(o: UnlistOpts): Promise<SellResult> {
   const d = deps();
   const op = parseOutpoint(o.outpoint);
   if (!o.dryRun && d.stopped()) return { ok: false, text: 'Refused: all agents are stopped (bwalletx resume)' };
-  const acct = await d.open(o.account);
+  const { acct, seen } = watched(await d.open(o.account));
   try {
     // Live: one spend at a time per account (as send and buy do), so parallel calls can't all pass the cap.
     const body = async (): Promise<SellResult> => {
@@ -495,12 +523,11 @@ export async function unlist(o: UnlistOpts): Promise<SellResult> {
       if (o.confirm && !(await o.confirm(`Cancel the listing of ${what} (${op.us}) and return it to ${acct.name}?`))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
       const stopped = stoppedBeforeSending(d, acct.name, 0, `unlist ${what}`);
       if (stopped) return { ok: false, text: stopped };
-      const { res } = await run();
-      const txid = txidFromResult(res, 'Cancel');
+      const { txid, spend } = await recorded(d, acct.name, seen, { action: 'list-cancel', detail: `Unlisting ${what} (${op.us})`, usd: 0 }, 'Cancel', run);
       await acct.sendWaiting();
       if (rec) d.records.save(acct.name, d.records.load(acct.name).filter((r) => !sameOutpoint(r.outpoint, op.us)));
       const text = `Unlisted ${what} (${op.us})`;
-      d.log(acct.name, { at: Date.now(), action: 'list-cancel', detail: text, usd: 0, txid });
+      spend.sent({ detail: text, txid });
       return { ok: true, text, txid, outpoint: op.us };
     };
     return o.dryRun ? await body() : await d.lock(acct.name, body);
@@ -591,7 +618,7 @@ export async function buyListing(o: BuyListingOpts): Promise<SellResult> {
   const what = l.token ? `${l.token.amount} units of ${l.token.id}` : `ordinal ${op.us}`;
   const breakdown = `${l.priceSats.toLocaleString()} sats to seller + ${fee} market fee${ov ? ` + ${ov.sats} overlay fee` : ''} + network fee`;
 
-  const acct = await d.open(o.account);
+  const { acct, seen } = watched(await d.open(o.account));
   try {
     // Live: one spend at a time per account (as send and buy do), so parallel calls can't all pass the cap.
     const body = async (): Promise<SellResult> => {
@@ -610,11 +637,10 @@ export async function buyListing(o: BuyListingOpts): Promise<SellResult> {
       // The confirm prompt may have waited: STOP, the stop flag and the cap are read again, for this purchase.
       const stopped = stoppedBeforeSending(d, acct.name, usd, `buy ${what}`);
       if (stopped) return { ok: false, text: stopped };
-      const { res } = await run(false);
-      const txid = txidFromResult(res, 'Purchase');
+      const { txid, spend } = await recorded(d, acct.name, seen, { action: 'buy', detail: `Buying ${what} (${op.us}) for ≈ ${fmtUsd(usd)}`, usd }, 'Purchase', () => run(false));
       await acct.sendWaiting();
       const text = `Bought ${what} for ≈ ${fmtUsd(usd)} (${sats} sats + network fee)`;
-      d.log(acct.name, { at: Date.now(), action: 'buy', detail: `${text} ${op.us}`, usd, txid });
+      spend.sent({ detail: `${text} ${op.us}`, txid });
       return { ok: true, text, txid, outpoint: op.us, sats };
     };
     return o.dryRun ? await body() : await d.lock(acct.name, body);

@@ -384,10 +384,12 @@ program
   .option('--title-from-filename', 'title each item from its file name')
   .option('--description <text>', 'description for every item')
   .option('--dry-run', 'print sizes and the cost estimate only; nothing is sent')
+  .option('--already-minted', 'an earlier mint got no answer and it IS on the phone: skip it')
+  .option('--not-minted', 'an earlier mint got no answer and it is NOT on the phone: mint it')
   .action(
-    run(async (files: string[], o: { account?: string; collection?: string; collectionId?: string; title?: string; titleFromFilename?: boolean; description?: string; dryRun?: boolean }) => {
+    run(async (files: string[], o: { account?: string; collection?: string; collectionId?: string; title?: string; titleFromFilename?: boolean; description?: string; dryRun?: boolean; alreadyMinted?: boolean; notMinted?: boolean }) => {
       const items = mint.itemsFor(files, o);
-      printSummary(await mint.runMint(items, { account: o.account, collection: collectionOf(o), description: o.description, dryRun: o.dryRun, out: asJson ? () => {} : console.log }));
+      printSummary(await mint.runMint(items, { account: o.account, collection: collectionOf(o), description: o.description, dryRun: o.dryRun, unanswered: mint.unansweredOf(o), out: asJson ? () => {} : console.log }));
     }),
   );
 
@@ -399,8 +401,10 @@ program
   .option('--collection-id <id>', 'add every entry to an existing collection of yours')
   .option('--description <text>', 'description for every item')
   .option('--dry-run', 'print sizes and the cost estimate only; nothing is sent')
+  .option('--already-minted', 'an earlier mint got no answer and it IS on the phone: skip it')
+  .option('--not-minted', 'an earlier mint got no answer and it is NOT on the phone: mint it')
   .action(
-    run(async (manifest: string, o: { account?: string; collection?: string; collectionId?: string; description?: string; dryRun?: boolean }) => {
+    run(async (manifest: string, o: { account?: string; collection?: string; collectionId?: string; description?: string; dryRun?: boolean; alreadyMinted?: boolean; notMinted?: boolean }) => {
       const progressPath = mint.progressPathFor(manifest);
       printSummary(
         await mint.runMint(mint.readManifest(manifest), {
@@ -408,6 +412,7 @@ program
           collection: collectionOf(o),
           description: o.description,
           dryRun: o.dryRun,
+          unanswered: mint.unansweredOf(o),
           progressPath,
           out: asJson ? () => {} : console.log,
         }),
@@ -423,9 +428,14 @@ strategy
   .option('--live', 'run live with real money (default: paper, $100 pretend book)')
   .action(
     run(async (file: string, o: { account?: string; live?: boolean }) => {
-      // Live = real money: the owner PIN at a terminal (BWALLETX_YES does not skip it). Paper needs nothing.
-      const owner = o.live ? await og.requireOwner(`load ${file} LIVE (real money) into ${resolveAccount(o.account).name}`) : null;
-      const r = await act.strategyLoad(file, o.account, !!o.live);
+      // Live = real money: the owner PIN at a terminal (BWALLETX_YES does not skip it). So does paper over a live one.
+      const name = resolveAccount(o.account).name;
+      const owner = o.live
+        ? await og.requireOwner(`load ${file} LIVE (real money) into ${name}`)
+        : act.strategyNeedsOwner(name)
+          ? await og.requireOwner(`replace ${name}'s live strategy with ${file} on paper`)
+          : undefined;
+      const r = await act.strategyLoad(file, o.account, !!o.live, undefined, owner);
       if (owner && r.mode === 'live') og.approveLiveStrategy(owner, r.account);
       print(r, () => `Loaded "${r.strategy.name}" v${r.strategy.version} into ${r.account} (${r.mode}${r.mode === 'paper' ? ', $100 paper book' : ''})`);
     }),
@@ -437,7 +447,13 @@ strategy
 strategy
   .command('unload')
   .option('-a, --account <name>')
-  .action(run((o: { account?: string }) => console.log(act.strategyUnload(o.account) ? 'Unloaded' : 'No strategy loaded')));
+  .action(
+    run(async (o: { account?: string }) => {
+      const name = resolveAccount(o.account).name;
+      const owner = act.strategyNeedsOwner(name) ? await og.requireOwner(`unload ${name}'s live strategy`) : undefined;
+      console.log(act.strategyUnload(name, owner) ? 'Unloaded' : 'No strategy loaded');
+    }),
+  );
 
 program
   .command('agent')
@@ -456,11 +472,34 @@ program
     run(async (o: { account?: string; limit: string }) => {
       const rows = await act.log(o.account, Number(o.limit));
       print(rows, () =>
-        rows.map((e) => `${new Date(e.at).toISOString()}  ${e.action.padEnd(12)} ${e.detail}${e.usd ? `  [${usd(e.usd)}]` : ''}${e.rule ? `  (${e.rule})` : ''}${e.txid ? `  ${e.txid}` : ''}`).join('\n') || 'No activity',
+        rows.map((e) => `${new Date(e.at).toISOString()}  ${e.action.padEnd(12)} ${e.detail}${e.usd ? `  [${usd(e.usd)}]` : ''}${e.rule ? `  (${e.rule})` : ''}${e.txid ? `  ${e.txid}` : ''}${e.note ? `\n    ${e.note}` : ''}`).join('\n') || 'No activity',
       );
     }),
   );
 
+program
+  .command('unconfirmed')
+  .description("payments that may or may not have gone out: looks each one up on the network and says what to do. They count toward the limits until that is known. Also lists coins held for a payment that was never sent")
+  .option('-a, --account <name>')
+  .option('--not-sent <id>', 'you are sure this one was never sent: stop counting it (owner PIN)')
+  .option('--release <id>', 'give back the coins of a payment that was built and never sent (owner PIN)')
+  .action(
+    run(async (o: { account?: string; notSent?: string; release?: string }) => {
+      const u = await import('./unconfirmed.js');
+      if (o.notSent) {
+        const owner = await og.requireOwner(`take payment ${o.notSent} off the limits as never sent`);
+        const text = await u.markNotSent(o.account, o.notSent, owner);
+        return print({ id: o.notSent, text }, () => text);
+      }
+      if (o.release) {
+        const owner = await og.requireOwner(`release held payment ${o.release}`);
+        const text = await u.releaseHeld(o.account, o.release, owner);
+        return print({ id: o.release, text }, () => text);
+      }
+      const rows = await u.checkUnconfirmed(o.account);
+      print(rows, () => rows.map((r) => `${r.id}  ${new Date(r.at).toISOString()}  ${usd(r.usd)}  ${r.detail}${r.txid ? `\n    ${r.txid}` : ''}\n    ${r.text}`).join('\n') || 'Every payment is accounted for.');
+    }),
+  );
 program
   .command('sync')
   .description("fetch merkle proofs for the agent wallet's unproven txs (fixes \"Maximum BEEF depth exceeded\"); nothing is broadcast")
@@ -568,6 +607,7 @@ brc
       try {
         const r = await w.wallet.abortAction({ reference: txid }, 'bwalletx-cli');
         appendLog(name, { at: Date.now(), action: 'brc100-abort', detail: `aborted held action ${txid}`, usd: 0 });
+        if (r.aborted) (await import('./unconfirmed.js')).settleAborted(name, txid);
         print(r, () => `Aborted ${txid}: nothing was sent and its coins are back in the wallet.`);
       } finally {
         await w.close();
@@ -757,7 +797,9 @@ rec
   .option('--plugin', 'you installed the bRecordX Claude Code plugin: only set the key, leave settings.json alone')
   .action(
     run(async (o: { to?: string; account?: string; plugin?: boolean; for?: string; all?: boolean }) => {
-      const r = (await import('./record/actions.js')).recordOn(o);
+      const ra = await import('./record/actions.js');
+      const session = ra.recordKeyNeedsOwner(o) ? await og.requireOwner('choose whose key your work records are sealed to') : undefined;
+      const r = ra.recordOn(o, session);
       print(r, () =>
         [
           `Recording ${r.tools.map((t) => t.tool).join(', ')}. Every turn is sealed to ${short(r.owner)} and saved in ${r.folder}`,

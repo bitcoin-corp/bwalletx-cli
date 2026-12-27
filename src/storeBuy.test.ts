@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { P2PKH, PrivateKey, ProtoWallet, Utils, type WalletInterface } from '@bsv/sdk';
+import { StoppedBeforeSending } from './gate';
+import { foldSpends } from './spendLog';
+import { spentToday, type AgentLogEntry } from './strategy';
 import { buy, checkQuote, PENDING_REPEATS_MS, setStoreDeps, signRequest, signedMessage, SIGN_KEY_ID, SIGN_PROTOCOL, type Quote, type StoreDeps } from './storeBuy';
 
 const NOW = 1_800_000_000_000;
@@ -33,6 +36,8 @@ type RigOpts = {
   stopped?: boolean;
   /** Throws to refuse at the last check before broadcast. */
   recheck?: (name: string, usd: number, what: string) => void;
+  /** Our own BSV rate (default RATE); an Error is thrown, as when the price feed is down. */
+  rate?: number | Error;
   /** Observes the spend lock being taken (the rig always runs the body). */
   lock?: (name: string) => void;
 };
@@ -78,7 +83,10 @@ const rig = (opts: RigOpts = {}) => {
       return new Response(JSON.stringify(BODIES[st] ?? { error: 'x' }), { status: st });
     }) as unknown as typeof fetch,
     open: async () => ({ name: 'agent1', wallet, close: async () => {} }),
-    rate: async () => RATE,
+    rate: async () => {
+      if (opts.rate instanceof Error) throw opts.rate;
+      return opts.rate ?? RATE;
+    },
     gate: () => opts.gate ?? { ok: true, paper: false },
     stopped: () => !!opts.stopped,
     recheck: (name, usd, what) => opts.recheck?.(name, usd, what),
@@ -87,7 +95,9 @@ const rig = (opts: RigOpts = {}) => {
     now: () => NOW,
     sleep: async (ms) => void sleeps.push(ms),
   });
-  return { calls, createAction, abortAction, logs, sleeps, identityKey: priv.toPublicKey().toString() };
+  /** The log as it reads back: one entry per payment. */
+  const entries = () => foldSpends(logs as AgentLogEntry[]);
+  return { calls, createAction, abortAction, logs, entries, sleeps, identityKey: priv.toPublicKey().toString() };
 };
 
 describe('checkQuote', () => {
@@ -140,7 +150,44 @@ describe('buy', () => {
     expect(r.calls[1].body).toMatchObject({ rawtx: '010203', fields: { product: 'theme', quote_id: 'a'.repeat(32), txid: 'bb'.repeat(32), intent: '1' } });
     expect((r.calls[2].body.fields as Record<string, string>).intent).toBeUndefined();
     expect(r.abortAction).not.toHaveBeenCalled();
-    expect(r.logs).toHaveLength(1);
+    expect(r.entries()).toHaveLength(1);
+    expect(r.entries()[0]).toMatchObject({ action: 'buy', state: 'sent', usd: 1 });
+  });
+
+  test('paid but the claim is refused: the money counts toward the daily cap', async () => {
+    const r = rig({ claimStatus: 402 });
+    const out = await buy({ product: 'theme', fields: { pack: 'vexvoid' }, maxUsd: 2 });
+    expect(out).toMatchObject({ ok: false, txid: 'bb'.repeat(32) });
+    expect(r.entries()).toHaveLength(1);
+    expect(spentToday(r.entries(), NOW)).toBe(1);
+  });
+
+  test('not sent, or refused by the network: nothing counts', async () => {
+    for (const o of [{ intentStatus: 402 }, { send: 'failed' }]) {
+      const r = rig(o);
+      await buy({ product: 'theme', maxUsd: 2 }).catch(() => null);
+      expect(spentToday(r.entries(), NOW)).toBe(0);
+    }
+  });
+
+  test('stopped as the wallet is about to send: released, nothing counts', async () => {
+    const r = rig();
+    r.createAction.mockImplementation(async (a) => {
+      if (a.options?.sendWith) throw new StoppedBeforeSending('Stopped before sending: all agents are stopped', 'stop');
+      return { txid: 'bb'.repeat(32), tx: [1, 2, 3] };
+    });
+    const out = await buy({ product: 'theme', maxUsd: 2 });
+    expect(out).toMatchObject({ ok: false, text: expect.stringMatching(/Stopped before sending/) });
+    expect(r.abortAction).toHaveBeenCalledTimes(1);
+    expect(r.calls.map((c) => c.path)).toEqual(['quote', 'buy']); // the intent only: never claimed
+  });
+
+  test.each([['the price feed is down', new Error('No BSV price')], ['it answers 0', 0], ['it answers nonsense', Number.NaN]])('no BSV price of our own (%s): refused, nothing built', async (_w, rate) => {
+    const r = rig({ rate });
+    const out = await buy({ product: 'theme', maxUsd: 2 });
+    expect(out.ok).toBe(false);
+    expect(out.text).toMatch(/BSV price/);
+    expect(r.createAction).not.toHaveBeenCalled();
   });
 
   test('202 is pending, NOT bought: asked again a few times, then reported as pending, never released', async () => {

@@ -136,7 +136,7 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
   server.registerTool(
     'strategy_load',
     {
-      description: 'Load a bwalletx.strategy/1 file (path on this machine) into an account. Always loads in PAPER mode from MCP; switching to live is a human step (`bwalletx strategy load --live`).',
+      description: 'Load a bwalletx.strategy/1 file (path on this machine) into an account. Always loads in PAPER mode from MCP, and is refused while a live strategy is in force (replacing or unloading one takes the owner PIN, in a terminal); switching to live is a human step (`bwalletx strategy load --live`).',
       inputSchema: { file: z.string(), account },
     },
     wrap(({ file, account: a }: { file: string; account?: string }) => act.strategyLoad(file, a, false)),

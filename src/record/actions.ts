@@ -7,6 +7,8 @@ import * as codex from './codexHooks.js';
 import { hookCommand } from './hookFiles.js';
 import { isIdentityKey } from './seal.js';
 import { resolveAccount } from '../store.js';
+import { readOwnerState } from '../owner.js';
+import { OwnerRefused, type OwnerSession } from '../ownerGate.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -76,8 +78,8 @@ export type OnOptions = {
   scriptPath?: string;
 };
 
-/** Seal future turns to `to` (an identity key) or to an imported account's identity key, and add the hooks. */
-export function recordOn(o: OnOptions) {
+/** The key `record on` would seal to: `--to`, or an imported account's identity key. */
+function ownerKeyOf(o: OnOptions): string {
   let owner = o.to?.trim().toLowerCase();
   if (!owner && o.account) {
     const a = resolveAccount(o.account);
@@ -86,6 +88,22 @@ export function recordOn(o: OnOptions) {
   }
   if (!owner) throw new Error('Say whose key to seal to: --to <identity key> (connect on brecordx.com to see yours), or --account <name>.');
   if (!isIdentityKey(owner)) throw new Error('--to must be a bWalletX identity key: 66 hex characters starting 02 or 03.');
+  return owner;
+}
+
+/**
+ * Does setting this key need the owner PIN? Whoever holds the key can read every record made from then on, so changing it
+ * always does, and so does the first one once this machine has an owner PIN. The key already in use never does.
+ */
+export const recordKeyNeedsOwner = (o: OnOptions): boolean => {
+  const prev = readRecordConfig();
+  return prev ? prev.owner !== ownerKeyOf(o) : readOwnerState().state !== 'unset';
+};
+
+/** Seal future turns to `to` (an identity key) or to an imported account's identity key, and add the hooks. */
+export function recordOn(o: OnOptions, session?: OwnerSession) {
+  const owner = ownerKeyOf(o);
+  if (!session && recordKeyNeedsOwner(o)) throw new OwnerRefused('Refused: choosing whose key your records are sealed to needs the owner PIN. Run `bwalletx record on` yourself in your own terminal.');
   const files: ToolFiles = { ...o.files, ...(o.settingsFile ? { claude: o.settingsFile } : {}) };
   const tools = chooseTools(o.for, o.all, files);
   const hooked = tools.filter((t) => !(t === 'claude' && o.plugin));

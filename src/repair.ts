@@ -11,9 +11,12 @@
  *      input BEEF), oldest first, and marks it unmined/unproven when ARC accepts it;
  *   2. frees outputs left unspendable by failed actions: an output that is not itself from a failed tx, is spent by
  *      nothing in storage, and the chain says is unspent becomes spendable again.
+ * While STOP is on (or the account is stopped) step 1 sends nothing: queued txs stay queued and are reported as held.
+ * Step 2 only updates the wallet's own records, so it still runs.
  * `assertNothingUnsent` lets spends refuse to build on a parent the network hasn't seen.
  */
 import { Beef, Transaction, Utils } from '@bsv/sdk';
+import { assertMaySend, sendsStopped } from './gate.js';
 
 /** The slice of a knex handle this module uses (the CLI's SQLite storage). */
 export type Db = (table: string) => any; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -39,6 +42,7 @@ export const wocGetTx: GetTx = async (txid) => {
 
 /** POST one tx to ARC; ok when ARC took it (or already has it). */
 export const postToArc: Post = async (rawTx) => {
+  assertMaySend('a queued transaction');
   const r = await fetch(`${ARC_URL}/v1/tx`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -97,13 +101,19 @@ export type RepairReport = {
   skipped: { outpoint: string; reason: string }[];
 };
 
-export async function repairWallet(db: Db, o: { post?: Post; isUnspent?: IsUnspent; getTx?: GetTx } = {}): Promise<RepairReport> {
+export async function repairWallet(db: Db, o: { post?: Post; isUnspent?: IsUnspent; getTx?: GetTx; account?: string } = {}): Promise<RepairReport> {
   const post = o.post ?? postToArc;
   const isUnspent = o.isUnspent ?? wocIsUnspent;
   const getTx = o.getTx ?? wocGetTx;
   const report: RepairReport = { rebroadcast: [], landed: [], freed: [], skipped: [] };
 
   for (const req of await unsentReqs(db)) {
+    // Read again for each one: a stop can land while earlier ones are being sent.
+    const stopped = sendsStopped(o.account);
+    if (stopped) {
+      report.rebroadcast.push({ txid: req.txid, ok: false, detail: `held, still queued: ${stopped}` });
+      continue;
+    }
     let res: Awaited<ReturnType<Post>>;
     try {
       res = await post(extendedHex(req));

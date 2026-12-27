@@ -1,7 +1,37 @@
 # Changelog
 
-## Unreleased
+## 0.11.0
 
+- **Stop holds everything that can send.** `repair`, `brc100 fund`, mints on a paired phone and an account's own stop
+  flag are covered too: one check sits at the last step of every sending path. While stopped, `repair` still tidies the
+  wallet's records but leaves queued payments queued.
+- **`serve`: a site works with its own records only.** `listOutputs` and `listActions` return what that site made itself
+  through serve; it can remove only its own outputs; the wallet's own baskets and labels are refused, and so is adding
+  or removing anything while stopped. With `--allow-token-transfers` a site can still read the token baskets.
+- **`serve`: tokens and collectibles count in every basket.** A site can't name one as an input without
+  `--allow-token-transfers`, and with it their value in sats counts toward the caps.
+- **`serve`: protocols that belong to one bWalletX site are refused to the others**, as in the app.
+- **Store purchases** need a BSV price of our own to check the quote with, and a payment that was sent counts toward the
+  daily cap even if the Store refuses the claim.
+- **A live strategy is unloaded or replaced only with the owner PIN.** If its file is missing, spending is refused until
+  the owner loads or unloads it. If you unloaded a live strategy with an earlier version, run
+  `bwalletx strategy unload` once.
+- **`record on`**: changing whose key records are sealed to needs the owner PIN.
+- **MCP mints** refuse hard links and send only the file that was checked.
+- **Paymail**: only https hosts on public addresses are contacted.
+- **A payment counts toward the caps from before it is sent**, in every command that pays, `serve` and phone payments
+  included. It is taken off only when it is certain that nothing went out, so a crash or a lost answer never hides one.
+  New command `bwalletx unconfirmed` lists payments that may or may not have gone out, looks each one up on the network
+  and says what to do; `--not-sent <id>` (owner PIN) takes one off. The activity log has a line before and a line after
+  each payment.
+- **Coins held by a payment that was never sent** (bwalletx was stopped half way) are listed by `bwalletx unconfirmed` too.
+  `--release <id>` (owner PIN) gives them back at once; a reservation that has run out is cleared when the wallet opens.
+- **A mint the phone never answered is not asked for again.** The next run stops and asks; look on the phone, then add
+  `--already-minted` (skip it) or `--not-minted` (mint it).
+- **Paired phones**: only an answer that proves nothing was paid gives the amount back; a plain "not enough money" does.
+- **Two processes starting right after a crash** can no longer both take the account's spend lock.
+- A strategy file that can't be read can be unloaded, and a damaged line in the activity log no longer stops spending.
+- The list of protocols the wallet keeps for itself is up to date with the app.
 - Updated the outside packages with known problems (`ws`, `zod` and the ones behind them). Nothing else changed.
 
 ## 0.10.0

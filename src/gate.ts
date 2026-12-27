@@ -18,6 +18,7 @@ import {
   type RuleState,
 } from './strategy.js';
 import { allStopped, appendLog, getLoaded, getLoadedStrict, getPaper, readLog, resolveAccount, setPaper, type AccountConfig } from './store.js';
+import { isUnconfirmed } from './spendLog.js';
 import { RATE_LIMIT_PER_HOUR } from './limits.js';
 import { effectiveAccount, liveApproved, readOwnerState } from './owner.js';
 
@@ -30,6 +31,12 @@ export const isSpendEntry = (e: AgentLogEntry) => /^(send|buy|sell|list|failed|p
 export const rateLimited = (log: AgentLogEntry[], now: number, limit = RATE_LIMIT_PER_HOUR) =>
   log.filter((e) => e.at > now - HOUR && e.at <= now && isSpendEntry(e)).length >= limit;
 
+/** When payments we can't confirm are using up today's cap, say so: the owner can look them up. */
+const unconfirmedPart = (log: AgentLogEntry[], now: number) => {
+  const usd = spentToday(log.filter(isUnconfirmed), now);
+  return usd > 0 ? `; $${usd.toFixed(2)} of today's is not confirmed yet, see \`bwalletx unconfirmed\`` : '';
+};
+
 export type GateInput = {
   account: AccountConfig | null;
   stopAll: boolean;
@@ -39,7 +46,7 @@ export type GateInput = {
   action: ActionRequest;
   extra?: Omit<RuleState, 'spentTodayUsd' | 'spentTotalUsd'>;
   now: number;
-  /** false when a live strategy is loaded that the owner has not signed (owner.ts). Default true (pure tests). */
+  /** false when the live strategy in force is not the one the owner signed (owner.ts liveApproved). Default true (pure tests). */
   liveApproved?: boolean;
 };
 export type GateResult =
@@ -62,9 +69,11 @@ export const evaluateGate = ({ account, stopAll, log, loaded, book, action: a, e
     paper ? 0 : a.usd,
     now,
   );
-  if (!acct.ok) return refuse(acct.reason, acct.reason.startsWith('Over today') ? 'dailyCap' : 'stop');
+  if (!acct.ok) return refuse(acct.reason.startsWith('Over today') ? acct.reason + unconfirmedPart(log, now) : acct.reason, acct.reason.startsWith('Over today') ? 'dailyCap' : 'stop');
   // A live strategy file the owner did not sign with the PIN (hand-edited, or loaded live before 0.6.0).
-  if (!paper && loaded && !liveOk) return refuse('Live strategy not approved with the owner PIN (run `bwalletx strategy load <file> --live` in your own terminal)', 'owner');
+  if (!loaded && !liveOk)
+    return refuse('The live strategy the owner approved is not loaded any more. Load it again (`bwalletx strategy load <file> --live`) or drop it (`bwalletx strategy unload`); both take the owner PIN', 'owner');
+  if (!paper && !liveOk) return refuse('Live strategy not approved with the owner PIN (run `bwalletx strategy load <file> --live` in your own terminal)', 'owner');
   // Bigger spends wait for the owner (bAgents approvals). Paper fills never need it.
   const limit = account?.approveAboveUsd;
   if (!paper && limit != null && a.usd > limit) return refuse(`Needs owner approval: over $${limit} per action`, 'approval');
@@ -156,6 +165,32 @@ export class StoppedBeforeSending extends Error {
 }
 
 /**
+ * Why nothing may be sent right now, or null: STOP (the file, or owner settings that say so or don't verify), or
+ * `name`'s own stopped flag. Read from disk each time; anything that can't be read counts as stopped.
+ */
+export const sendsStopped = (name?: string): string | null => {
+  try {
+    if (allStopped()) return 'all agents are stopped';
+    if (name === undefined) return null;
+    const a = resolveAccount(name);
+    return effectiveAccount(a, readOwnerState()).stopped ? 'this agent account is stopped' : null;
+  } catch (e) {
+    return `could not read the stop switch or the account (${e instanceof Error ? e.message : String(e)})`;
+  }
+};
+
+/**
+ * The stop check at the very last step of EVERY way money can leave, gated spend or not. The functions that reach the
+ * network or the phone call it themselves (wallet.ts broadcast and notifyP2p, repair.ts, brc100.ts guardSends and
+ * relayToArc, paired.ts PhoneSession.call, mint.ts), so a command that forgets to check still sends nothing.
+ * It checks STOP only: caps and approvals belong to the spend itself (gateAction, preBroadcastCheck).
+ */
+export const assertMaySend = (what: string, name?: string): void => {
+  const why = sendsStopped(name);
+  if (why) throw new StoppedBeforeSending(`Stopped before sending: ${what} was not sent: ${why} (bwalletx resume)`, 'stop');
+};
+
+/**
  * The last check before anything leaves the machine (a broadcast, a payee host, a toolbox createAction that sends).
  * gateAction runs once at the start of a spend; between it and the broadcast the key is unlocked, a paymail
  * resolved, a tx built and maybe a confirm prompt answered, which can take a while. This re-reads, from disk:
@@ -165,9 +200,9 @@ export class StoppedBeforeSending extends Error {
  *
  * `usd` is the WHOLE amount of this spend. Every caller runs this before this spend's own log entry is written
  * (spends are logged after they are sent, and gateAction logs only refusals), so the log holds only earlier spends
- * and nothing is counted twice.
+ * and nothing is counted twice. A payment already on record (spend.ts) passes its txid as `own` to leave itself out.
  */
-export const preBroadcastCheck = (name: string, usd: number, what = 'this spend', now = Date.now()): void => {
+export const preBroadcastCheck = (name: string, usd: number, what = 'this spend', now = Date.now(), own?: string): void => {
   const refuse = (reason: string, rule: string): never => {
     const detail = `Stopped before sending: ${what}${usd > 0 ? ` ($${usd.toFixed(2)})` : ''} was not broadcast: ${reason}`;
     try {
@@ -185,7 +220,7 @@ export const preBroadcastCheck = (name: string, usd: number, what = 'this spend'
     const st = readOwnerState();
     const a = resolveAccount(name);
     account = { ...a, ...effectiveAccount(a, st) };
-    log = readLog(name);
+    log = readLog(name).filter((e) => own === undefined || e.txid !== own);
   } catch (e) {
     return refuse(`could not read the stop switch, the account or its log (${e instanceof Error ? e.message : String(e)})`, 'stop');
   }
@@ -193,7 +228,7 @@ export const preBroadcastCheck = (name: string, usd: number, what = 'this spend'
   if (account.stopped) return refuse('this agent account is stopped', 'stop');
   if (account.dailyCapUsd !== null) {
     const left = account.dailyCapUsd - spentToday(log, now);
-    if (usd > left + 1e-9) return refuse(`over today's cap ($${Math.max(0, left).toFixed(2)} left of $${account.dailyCapUsd})`, 'dailyCap');
+    if (usd > left + 1e-9) return refuse(`over today's cap ($${Math.max(0, left).toFixed(2)} left of $${account.dailyCapUsd}${unconfirmedPart(log, now)})`, 'dailyCap');
   }
   const limit = account.approveAboveUsd;
   if (limit != null && usd > limit + 1e-9) return refuse(`needs owner approval: over $${limit} per action`, 'approval');

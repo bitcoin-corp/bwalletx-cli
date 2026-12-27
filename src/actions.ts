@@ -5,26 +5,38 @@ import { bsvBalanceSats, bsvUsd, listings, normTokenId, outpointUnspent, overlay
 import { P2PKH, PrivateKey, Transaction } from '@bsv/sdk';
 import { buildPurchase, marketFeeSats, verifyPurchase } from './buy.js';
 import { getPassphrase } from './passphrase.js';
-import { gateAction, preBroadcastCheck, StoppedBeforeSending } from './gate.js';
+import { gateAction, sendsStopped, StoppedBeforeSending } from './gate.js';
+import { beginSpend, messageOf, phoneProvesNotSent, startSpend, type Spend } from './spend.js';
+import { isUnconfirmed, unconfirmedNote } from './spendLog.js';
 import { callPhone } from './paired.js';
+import { liveInForce, readOwnerState } from './owner.js';
+import { OwnerRefused, OwnerSession } from './ownerGate.js';
 import { DIRECTORY_LINE, NotOfferedError, isDirectoryOnly, notOffered } from './directoryOnly.js';
 
 // ---- paired accounts: the phone holds the keys and runs its own checks (paired.ts) ----
 type PhoneBalance = { bsv: { sats: number; usd: number | null }; tokens: { id: string; sym?: string; amount: string; dec?: number }[]; paper: unknown };
 const phoneDo = async (name: string, action: string, params: unknown): Promise<{ ok: boolean; text: string; txid?: string }> => {
-  if (allStopped()) return { ok: false, text: 'Refused: all agents are stopped (bwalletx resume)' };
+  const stopped = sendsStopped(name);
+  if (stopped) return { ok: false, text: `Refused: ${stopped} (bwalletx resume)` };
+  const usd = (params as { usd?: number }).usd ?? 0;
+  const spend = beginSpend(name, { action, detail: `Asked the phone to ${action} for $${usd.toFixed(2)}`, usd });
   try {
     const r = await callPhone<{ text: string; txid: string | null }>(name, action, params);
-    if (r.txid) appendLog(name, { at: Date.now(), action, detail: r.text, usd: 0, txid: r.txid });
+    if (r.txid) spend.sent({ detail: r.text, txid: r.txid });
+    else spend.notSent({ action: `phone-${action}`, detail: `${r.text} (nothing sent)` }); // on paper there
     return { ok: true, text: r.text, ...(r.txid && { txid: r.txid }) };
   } catch (e) {
-    return { ok: false, text: e instanceof Error ? e.message : String(e) };
+    if (phoneProvesNotSent(e)) {
+      spend.notSent({ action: 'failed', detail: `${action} on the phone: ${messageOf(e)} (nothing sent)` });
+      return { ok: false, text: messageOf(e) };
+    }
+    spend.unknown({ action: 'failed', detail: `${action} on the phone for $${usd.toFixed(2)}: ${messageOf(e)}` });
+    return { ok: false, text: `${messageOf(e)} The phone may have paid, so this counts toward your limits. Check before trying again: bwalletx unconfirmed` };
   }
 };
 import { parseStrategy, type Loaded, type PaperBook, type AgentLogEntry } from './strategy.js';
 import {
   DEFAULT_DAILY_CAP_USD,
-  allStopped,
   appendLog,
   getLoaded,
   getPaper,
@@ -34,6 +46,7 @@ import {
   resolveAccount,
   saveKeyFile,
   setLoaded,
+  strategyFileThere,
   setPaper,
   withSpendLock,
   writeConfig,
@@ -147,6 +160,9 @@ export const price = (tokenId: string) => {
   return tokenPrice(id);
 };
 
+/** Added to the answer when a payment failed after it was handed out. */
+const MAYBE_SENT = '. It may have gone out all the same, so it counts toward your limits. Check before paying again: bwalletx unconfirmed';
+
 export type SendResult = { ok: boolean; paper?: boolean; text: string; txid?: string; sats?: number };
 
 export async function send(usd: number, to: string, account?: string, opts: { passphrase?: string; satsPerKb?: number } = {}): Promise<SendResult> {
@@ -165,9 +181,9 @@ async function sendLocked(a: AccountConfig, usd: number, to: string, opts: { pas
   if (!g.ok) return { ok: false, text: `Refused: ${g.reason}` };
   if (g.paper) return { ok: true, paper: true, text: `Paper send of $${usd.toFixed(2)} to ${to} (nothing signed)`, sats };
   const rule = getLoaded(a.name)?.strategy.name;
-  // Once a signed tx has been handed to a broadcaster it may be out even if the call failed (timeouts):
-  // such a failure still counts against the daily cap.
-  let handedOut = false;
+  // On record from just before the signed tx is handed to anyone. After that it may be out even if the call failed
+  // (timeouts), so such a failure keeps counting.
+  let spend: Spend | undefined;
   try {
     const keys = await unlock(a.name, opts.passphrase);
     const sender = a.identityAddress;
@@ -176,21 +192,24 @@ async function sendLocked(a: AccountConfig, usd: number, to: string, opts: { pas
     dest.outputs = checkPaymentOutputs(to, dest.outputs, sats);
     const tx = await buildSend(keys.payPk, dest, opts.satsPerKb ?? readConfig().satsPerKb ?? DEFAULT_SATS_PER_KB);
     // Unlock, paymail and build took time: STOP, the account's stop flag and the cap are read again right here.
-    preBroadcastCheck(a.name, usd, `send to ${to}`);
-    handedOut = true;
-    let txid: string;
+    let txid = tx.id('hex');
+    spend = startSpend(a.name, `send to ${to}`, { action: 'send', detail: `Sending $${usd.toFixed(2)} (${sats} sats) to ${to}`, usd, txid, ...(rule && { rule }) });
     if (dest.p2p) {
       await notifyP2p(dest.p2p, tx, sender);
-      txid = await broadcast(tx).catch(() => tx.id('hex'));
+      txid = await broadcast(tx).catch(() => txid);
     } else txid = await broadcast(tx);
-    appendLog(a.name, { at: Date.now(), action: 'send', detail: `Sent $${usd.toFixed(2)} (${sats} sats) to ${to}`, usd, txid, ...(rule && { rule }) });
+    spend.sent({ detail: `Sent $${usd.toFixed(2)} (${sats} sats) to ${to}`, txid });
     return { ok: true, text: `Sent $${usd.toFixed(2)} (${sats} sats) to ${to}`, txid, sats };
   } catch (e) {
     // Refused just before sending: already logged (stop-effective / refused), nothing left the machine.
-    if (e instanceof StoppedBeforeSending) return { ok: false, text: e.message };
-    const msg = e instanceof Error ? e.message : String(e);
-    appendLog(a.name, { at: Date.now(), action: 'failed', detail: `Send $${usd.toFixed(2)} to ${to} failed: ${msg}${handedOut ? ' (may have been broadcast: counted against the cap)' : ''}`, usd: handedOut ? usd : 0 });
-    return { ok: false, text: `Send failed: ${msg}` };
+    if (e instanceof StoppedBeforeSending) {
+      spend?.notSent({ action: 'failed', detail: e.message });
+      return { ok: false, text: e.message };
+    }
+    const msg = messageOf(e);
+    if (spend) spend.unknown({ action: 'failed', detail: `Send $${usd.toFixed(2)} to ${to} failed: ${msg} (may have been broadcast: counted against the cap)` });
+    else appendLog(a.name, { at: Date.now(), action: 'failed', detail: `Send $${usd.toFixed(2)} to ${to} failed: ${msg}`, usd: 0 });
+    return { ok: false, text: `Send failed: ${msg}${spend ? MAYBE_SENT : ''}` };
   }
 }
 
@@ -270,11 +289,13 @@ async function buyLocked(a: AccountConfig, id: string, maxUsd: number, now: numb
   // gate skipped the live checks (cap, approve-above), so never sign on that answer.
   if (g.paper) return { ok: false, text: 'Refused: the strategy is in paper mode now; nothing signed' };
   const rule = loaded?.strategy.name;
-  // Set once the signed purchase is handed to a broadcaster: a failure after that may still have spent.
-  let handedOut = false;
+  // On record from just before the signed purchase is handed to a broadcaster: a failure after that may still have spent.
+  let spend: Spend | undefined;
   const fail = (msg: string): BuyResult => {
-    appendLog(a.name, { at: Date.now(), action: 'failed', detail: `Buy ${+pick.tokens.toFixed(6)} ${name} for $${usd.toFixed(2)} failed: ${msg}${handedOut ? ' (may have been broadcast: counted against the cap)' : ''}`, usd: handedOut ? usd : 0 });
-    return { ok: false, text: `Buy failed: ${msg}` };
+    const detail = `Buy ${+pick.tokens.toFixed(6)} ${name} for $${usd.toFixed(2)} failed: ${msg}`;
+    if (spend) spend.unknown({ action: 'failed', detail: `${detail} (may have been broadcast: counted against the cap)` });
+    else appendLog(a.name, { at: Date.now(), action: 'failed', detail, usd: 0 });
+    return { ok: false, text: `Buy failed: ${msg}${spend ? MAYBE_SENT : ''}` };
   };
   try {
     const keys = await unlock(a.name, opts.passphrase);
@@ -298,8 +319,7 @@ async function buyLocked(a: AccountConfig, id: string, maxUsd: number, now: numb
     if (opts.confirm && !(await opts.confirm(q))) return { ok: false, text: 'Not confirmed (pass --yes to skip)' };
     if (!(await outpointUnspent(pick.outpoint))) return fail('listing was just bought or cancelled');
     // The build and the confirm prompt took time: STOP, the stop flag and the cap are read again, for the real total.
-    preBroadcastCheck(a.name, allUsd, `buy ${name}`);
-    handedOut = true;
+    spend = startSpend(a.name, `buy ${name}`, { action: 'buy', detail: `Buying ${+pick.tokens.toFixed(6)} ${name} for $${allUsd.toFixed(2)}`, usd: allUsd, txid: tx.id('hex'), ...(rule && { rule }) });
     const txid = await broadcast(tx);
     try {
       await submitOverlay(tx.toBEEF(true), id);
@@ -307,11 +327,14 @@ async function buyLocked(a: AccountConfig, id: string, maxUsd: number, now: numb
       /* best effort, as in the app */
     }
     const detail = `Bought ${+pick.tokens.toFixed(6)} ${name} for $${allUsd.toFixed(2)} (${v.totalSats} sats) @ $${priceUsd.toPrecision(4)}`;
-    appendLog(a.name, { at: Date.now(), action: 'buy', detail, usd: allUsd, txid, ...(rule && { rule }) });
+    spend.sent({ detail, txid });
     return { ok: true, text: detail, txid, outpoint: pick.outpoint, sats: v.totalSats };
   } catch (e) {
     // Refused just before sending: already logged (stop-effective / refused), nothing left the machine.
-    if (e instanceof StoppedBeforeSending) return { ok: false, text: e.message };
+    if (e instanceof StoppedBeforeSending) {
+      spend?.notSent({ action: 'failed', detail: e.message });
+      return { ok: false, text: e.message };
+    }
     return fail(e instanceof Error ? e.message : String(e));
   }
 }
@@ -343,7 +366,7 @@ async function buyDryRun(id: string, maxUsd: number): Promise<BuyResult> {
   };
 }
 
-export async function strategyLoad(file: string, account: string | undefined, live: boolean, now = Date.now()) {
+export async function strategyLoad(file: string, account: string | undefined, live: boolean, now = Date.now(), owner?: OwnerSession) {
   const a = resolveAccount(account);
   const r = parseStrategy(readFileSync(file, 'utf8'));
   if (!r.ok) throw new Error(`Strategy refused:\n  - ${r.errors.join('\n  - ')}`);
@@ -352,11 +375,15 @@ export async function strategyLoad(file: string, account: string | undefined, li
     await callPhone(a.name, 'strategy_load', { strategy: r.strategy });
     return { account: a.name, mode: 'paper' as const, strategy: r.strategy };
   }
+  needOwnerFor(a.name, 'loading another over it', owner);
   const mode: Loaded['mode'] = live ? 'live' : 'paper';
   let startValueUsd: number | undefined;
   if (live && r.strategy.rules.stop?.downPct) startValueUsd = (await balance(a.name)).totalUsd;
   setLoaded(a.name, { strategy: r.strategy, mode, loadedAt: now, ...(startValueUsd !== undefined && { startValueUsd }) });
-  if (mode === 'paper') setPaper(a.name, null);
+  if (mode === 'paper') {
+    setPaper(a.name, null);
+    dropApproval(a.name, owner); // a live one is signed by the caller (approveLiveStrategy)
+  }
   appendLog(a.name, { at: now, action: 'strategy', detail: `Loaded ${r.strategy.name} v${r.strategy.version} (${mode})`, usd: 0 });
   return { account: a.name, mode, strategy: r.strategy };
 }
@@ -371,18 +398,33 @@ export const strategyShow = async (account?: string) => {
   return l ? { account: a.name, ...l, ...(l.mode === 'paper' && { paper: getPaper(a.name) }) } : { account: a.name, strategy: null };
 };
 
-export const strategyUnload = (account?: string) => {
+/** Does taking away what is loaded now need the owner PIN? Yes while a live strategy is in force. */
+export const strategyNeedsOwner = (account?: string) => {
+  const a = resolveAccount(account);
+  return a.kind !== 'paired' && liveInForce(readOwnerState(), a.name, getLoaded(a.name));
+};
+/** A live strategy's rules are the owner's: only a session opened with the PIN (requireOwner) takes them away. */
+const needOwnerFor = (name: string, what: string, owner?: OwnerSession) => {
+  if (!owner && strategyNeedsOwner(name)) throw new OwnerRefused(`Refused: ${name} has a live strategy, and ${what} needs the owner PIN. Run it yourself in your own terminal.`);
+};
+const dropApproval = (name: string, owner?: OwnerSession) => void owner?.update((b) => void (OwnerSession.entry(b, name).liveStrategy = null));
+
+export const strategyUnload = (account?: string, owner?: OwnerSession) => {
   const a = resolveAccount(account);
   if (a.kind === 'paired') throw new Error('Unload a paired account’s strategy in bWalletX (Agents › Strategy › Unload).');
+  needOwnerFor(a.name, 'unloading it', owner);
   const l = getLoaded(a.name);
-  if (!l) return false;
+  if (!l && !strategyNeedsOwner(a.name) && !strategyFileThere(a.name)) return false; // a file that can't be read is removed too
   setLoaded(a.name, null);
-  appendLog(a.name, { at: Date.now(), action: 'strategy', detail: `Unloaded ${l.strategy.name}`, usd: 0 });
+  dropApproval(a.name, owner);
+  appendLog(a.name, { at: Date.now(), action: 'strategy', detail: `Unloaded ${l?.strategy.name ?? 'the strategy'}${owner ? ' (owner PIN)' : ''}`, usd: 0 });
   return true;
 };
 
-export const log = async (account?: string, limit = 50) => {
+export const log = async (account?: string, limit = 50): Promise<(AgentLogEntry & { note?: string })[]> => {
   const a = resolveAccount(account);
   if (a.kind === 'paired') return callPhone<AgentLogEntry[]>(a.name, 'log', { limit });
-  return readLog(a.name).slice(-limit);
+  return readLog(a.name)
+    .slice(-limit)
+    .map((e) => (isUnconfirmed(e) ? { ...e, note: unconfirmedNote(e) } : e));
 };

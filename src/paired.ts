@@ -35,6 +35,7 @@ import {
   type RelayFrame,
 } from './pair/protocol.js';
 import { inOrder } from './pair/in-order.js';
+import { assertMaySend } from './gate.js';
 import { DEFAULT_DAILY_CAP_USD, home, readConfig, readJsonFile, writeConfig, writeJsonFile } from './store.js';
 
 export const CLI_ORIGIN = 'https://cli.bwalletx.com';
@@ -293,6 +294,19 @@ function round(name: string, mode: 'agent' | 'brc100', out: (s: string) => void,
  */
 export const MIN_REQUEST_GAP_MS = 2_200;
 
+/** Mark a failure as one before the phone was asked anything, so nothing can have been paid (spend.ts). */
+const notAsked = async <T>(fn: () => Promise<T>): Promise<T> => {
+  try {
+    return await fn();
+  } catch (e) {
+    throw Object.assign(e instanceof Error ? e : new Error(String(e)), { notAsked: true });
+  }
+};
+
+/** Phone requests that make it sign and send: refused while stopped. Reads, uploads and paper strategies are not. */
+const movesMoney = (action: string, params: unknown) =>
+  ['send', 'buy', 'mint'].includes(action) || (action === 'brc100' && ['createAction', 'signAction'].includes(String((params as { method?: unknown } | null)?.method)));
+
 /**
  * One open connection to the phone for many requests (minting a batch). The app must be open (and
  * unlocked) on the paired account. Counters are saved after every frame, so a crash can't replay.
@@ -308,7 +322,7 @@ export class PhoneSession {
 
   static async open(name: string): Promise<PhoneSession> {
     const s = new PhoneSession(name);
-    await s.connect();
+    await notAsked(() => s.connect());
     return s;
   }
 
@@ -374,9 +388,11 @@ export class PhoneSession {
   }
 
   async call<T = unknown>(action: string, params: unknown = {}, timeoutMs = CALL_TIMEOUT_MS): Promise<T> {
-    if (this.closed) throw new Error('Session closed');
+    if (this.closed) throw Object.assign(new Error('Session closed'), { notAsked: true });
     const wait = this.lastSend + MIN_REQUEST_GAP_MS - Date.now();
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    // Last thing before it goes: this request may have waited behind others, and a stop can land meanwhile.
+    if (movesMoney(action, params)) assertMaySend(`the ${action === 'brc100' ? 'payment' : action} request to the phone`, this.name);
     this.lastSend = Date.now();
     const id = `${action}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const result = new Promise<T>((resolve, reject) => {

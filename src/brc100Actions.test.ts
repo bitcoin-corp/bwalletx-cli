@@ -67,7 +67,11 @@ describe('withdrawFrom: gated like send', () => {
     const relay = vi.fn(async () => undefined);
     const r = await withdrawFrom('t', w, { amount: 'all', address: to, have: 10_300, rate: 50, relay });
     expect(r.sats).toBe(10_000);
-    expect(createAction).toHaveBeenCalledOnce();
+    // Built unsent first, then sent by its txid: one payment.
+    expect(createAction.mock.calls.map((c) => (c as unknown as [{ options: object }])[0].options)).toEqual([
+      { noSend: true, acceptDelayedBroadcast: false },
+      { sendWith: ['ab'.repeat(32)], acceptDelayedBroadcast: false },
+    ]);
     expect(relay).toHaveBeenCalledOnce();
     expect(readLog('t').at(-1)).toMatchObject({ action: 'send' });
   });

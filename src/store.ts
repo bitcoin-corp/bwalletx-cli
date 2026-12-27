@@ -7,10 +7,11 @@
  *   log/<name>.jsonl               activity log, one JSON entry per line (oldest first)
  *   STOP                           kill switch: while it exists every spending action is refused
  */
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, openSync, readSync, writeSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { home } from './limits.js';
 import { breakSealForStop, ownerForcesStop } from './owner.js';
+import { foldSpends } from './spendLog.js';
 import type { AgentLogEntry, Loaded, PaperBook } from './strategy.js';
 import { PAPER_START_USD } from './strategy.js';
 
@@ -99,10 +100,20 @@ export const updateAccount = (name: string, patch: Partial<AccountConfig>) => {
 const logFile = (name: string) => p('log', `${safe(name)}.jsonl`);
 export const appendLog = (name: string, e: AgentLogEntry) => {
   ensure(p('log'));
-  appendFileSync(logFile(name), JSON.stringify(e) + '\n', { mode: 0o600 });
+  const fd = openSync(logFile(name), 'a+', 0o600);
+  try {
+    // A process killed while writing leaves half a line: start a new one, so this entry isn't lost with it.
+    const { size } = fstatSync(fd);
+    const last = Buffer.alloc(1);
+    const torn = size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10;
+    writeSync(fd, `${torn ? '\n' : ''}${JSON.stringify(e)}\n`);
+    if (e.spend) fsyncSync(fd); // a payment must be on disk before it goes out
+  } finally {
+    closeSync(fd);
+  }
 };
 /**
- * Entries oldest first. No log yet = no entries; a log that is there but can't be read throws, so the daily cap and
+ * Entries oldest first, one per payment (spendLog.ts foldSpends). No log yet = no entries; a log that is there but can't be read throws, so the daily cap and
  * rate limit never read an unreadable log as "nothing spent today" (fails closed).
  */
 export const readLog = (name: string): AgentLogEntry[] => {
@@ -113,16 +124,18 @@ export const readLog = (name: string): AgentLogEntry[] => {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw new Error(`Can't read the activity log for ${name}: ${(e as Error).message}`);
   }
-  return text
+  const raw = text
     .split('\n')
     .filter(Boolean)
     .flatMap((l) => {
       try {
-        return [JSON.parse(l) as AgentLogEntry];
+        const e = JSON.parse(l) as AgentLogEntry | null;
+        return e && typeof e === 'object' ? [e] : []; // a damaged line must not stop the rest from being read
       } catch {
         return [];
       }
     });
+  return foldSpends(raw);
 };
 
 // ---- strategy + paper ----
@@ -146,6 +159,8 @@ export const getLoadedStrict = (name: string): Loaded | null => {
     throw new Error(`The loaded strategy for ${name} is not valid JSON (${(e as Error).message}); unload it or load it again`);
   }
 };
+/** Is there a strategy file, readable or not? */
+export const strategyFileThere = (name: string) => existsSync(p('strategies', `${safe(name)}.json`));
 export const setLoaded = (name: string, l: Loaded | null) => {
   const f = p('strategies', `${safe(name)}.json`);
   if (l) writeJson(f, l);
@@ -230,6 +245,35 @@ const lockStale = (dir: string, staleMs: number) => {
     return false; // pid not written yet (holder between mkdir and write): not stale
   }
 };
+/**
+ * Clear a lock left by a dead process. Two processes can find it dead at the same moment, and the slower one would then
+ * delete the lock the faster one has just taken, so both would hold it. Only the one that makes the `.clear` folder looks
+ * again and deletes; the other goes back to waiting.
+ */
+const clearStale = (dir: string, staleMs: number) => {
+  const mine = `${dir}.clear`;
+  try {
+    mkdirSync(mine, { mode: 0o700 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    // Clearing takes a moment; one this old was left by a process killed in the middle of it.
+    if (lockAge(mine) > 30_000) rmSync(mine, { recursive: true, force: true });
+    return false;
+  }
+  try {
+    if (lockStale(dir, staleMs)) rmSync(dir, { recursive: true, force: true });
+  } finally {
+    rmSync(mine, { recursive: true, force: true });
+  }
+  return true;
+};
+const lockAge = (dir: string) => {
+  try {
+    return Date.now() - statSync(dir).mtimeMs;
+  } catch {
+    return 0; // gone
+  }
+};
 const held = new Map<string, Promise<unknown>>();
 export async function withSpendLock<T>(name: string, fn: () => Promise<T>, o: { staleMs?: number; waitMs?: number } = {}): Promise<T> {
   const staleMs = o.staleMs ?? 10 * 60_000;
@@ -250,10 +294,7 @@ export async function withSpendLock<T>(name: string, fn: () => Promise<T>, o: { 
         break;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-        if (lockStale(dir, staleMs)) {
-          rmSync(dir, { recursive: true, force: true });
-          continue;
-        }
+        if (lockStale(dir, staleMs) && clearStale(dir, staleMs)) continue;
         if (Date.now() > deadline) throw new Error(`Another spend on ${name} is still running (lock ${dir}); try again`);
         await new Promise((r) => setTimeout(r, 250));
       }
