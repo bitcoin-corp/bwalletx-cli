@@ -252,11 +252,11 @@ export function createMcpServer(version: string, opts: McpOptions = {}) {
       return o.dryRun ? r : { ...r, progressPath };
     }),
   );
-  const product = z.enum(['theme', 'edition', 'branded']).describe('theme ($1), edition ($99/year) or branded (deposit; from $999 by quote)');
+  const product = z.enum(['theme', 'edition', 'branded']).describe('theme ($1), edition ($99/year) or branded (deposit; Setup $999, then Starter $99/month)');
   const productFields = z.record(z.string(), z.unknown()).optional().describe('The product\'s own fields from list_products (quote_fields), e.g. { pack: "vexvoid" }');
   server.registerTool(
     'list_products',
-    { description: 'bWalletX Store products agents can buy: $1 themes (VexVoid, NPG, NPGX, emoji…), the Theme edition ($99/year) and the Branded edition (from $999, by quote: buying pays the deposit with a brief). Read-only.' },
+    { description: 'bWalletX Store products agents can buy: $1 themes (VexVoid, NPG, NPGX, emoji…), the Theme edition ($99/year) and the Branded edition (Setup $999, then Starter $99/month or $990/year: buying pays the deposit, which counts towards the price, with a brief). Read-only.' },
     wrap(() => storeBuy.listProducts()),
   );
   server.registerTool(
