@@ -1,6 +1,6 @@
 /**
  * bWalletX Store for agents: list products, quote, buy (themes $1, Theme edition $99/year, Branded edition
- * deposit from $999 by quote). Talks to the agent purchase API (yours-mobile site/api/agent-buy.js):
+ * deposit; Setup $999, then Starter $99/month). Talks to the agent purchase API (yours-mobile site/api/agent-buy.js):
  *   GET  <api>/api/agent/products
  *   POST <api>/api/agent/quote   signed by the account's identity key (action agent-buy-quote)
  *   POST <api>/api/agent/buy     signed (agent-buy-claim) + the payment. As the bWalletX app does since the wallet

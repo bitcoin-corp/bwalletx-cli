@@ -453,7 +453,7 @@ accounts need `BWALLETX_PASSPHRASE` in the MCP env, paired accounts sign on the 
 | `unlist` | cancel one of the account's listings (`dryRun` builds only) |
 | `listings` | the account's open listings with price and live status |
 | `buy_listing` | buy one listing by outpoint, like `buy-listing` (+1% market fee; gated as `buy`; optional `maxUsd`; `dryRun` builds only) |
-| `list_products` | bWalletX Store products agents can buy ($1 themes, $99/year Theme edition, Branded edition from $999 by quote) |
+| `list_products` | bWalletX Store products agents can buy ($1 themes, $99/year Theme edition, Branded edition: Setup $999, then Starter $99/month) |
 | `quote` | signed 5-minute single-use quote: USD, sats at the live rate, MNEE amount (nothing paid) |
 | `buy_product` | quote → check → gate → pay from the BRC-100 wallet: the Store records it, the wallet broadcasts it, then the claim → granted to this identity key once the network has the payment (gated like `send`; `maxUsd`; `dryRun` builds only; API: `BWALLETX_STORE_API`, default https://pay.bwallet.space). `pending: true` = not bought yet: see "Store answers" below |
 | `strategy_show` | the loaded strategy, mode and paper book |
