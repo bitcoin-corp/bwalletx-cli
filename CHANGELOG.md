@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `repair`: a transaction the wallet had marked failed, and that is on the chain after all, waits for its proof afresh.
+  Before, the wallet could mark it failed again straight away.
+
 ## 0.11.0
 
 - **Stop holds everything that can send.** `repair`, `brc100 fund`, mints on a paired phone and an account's own stop

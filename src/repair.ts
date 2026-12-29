@@ -134,7 +134,8 @@ export async function repairWallet(db: Db, o: { post?: Post; isUnspent?: IsUnspe
     const onChain = await getTx(t.txid).catch(() => null);
     if (!onChain) continue;
     await db('transactions').where({ transactionId: t.transactionId }).update({ status: 'unproven' });
-    await db('proven_tx_reqs').where({ txid: t.txid }).update({ status: 'unmined' });
+    // attempts back to 0: the wallet gives up on a proof by this count before it asks for one, and would fail the tx again.
+    await db('proven_tx_reqs').where({ txid: t.txid }).update({ status: 'unmined', attempts: 0 });
     for (const v of onChain.vin)
       await db('outputs').where({ txid: v.txid, vout: v.vout }).update({ spendable: false, spentBy: t.transactionId });
     const own: { outputId: number; vout: number; satoshis: number }[] = await db('outputs')

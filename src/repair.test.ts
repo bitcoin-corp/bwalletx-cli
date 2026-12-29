@@ -10,6 +10,7 @@ beforeEach(async () => {
     t.increments('provenTxReqId');
     t.string('status');
     t.string('txid');
+    t.integer('attempts').defaultTo(0);
     t.binary('rawTx');
     t.binary('inputBEEF');
   });
@@ -105,6 +106,18 @@ describe('bwalletx repair', () => {
     const input = await db('outputs').where({ satoshis: 5089 }).first();
     expect(Boolean(input.spendable)).toBe(false);
     expect(input.spentBy).toBe(2);
+  });
+
+  test('a landed tx whose proof had been given up on waits for it afresh, or the wallet would fail it again at once', async () => {
+    const { txid } = await seed();
+    const stamp = 'b0'.repeat(32);
+    await db('proven_tx_reqs').insert({ status: 'invalid', txid: stamp, attempts: 145 });
+    await repairWallet(db, {
+      post: async () => ({ ok: true, status: 200, txStatus: 'SEEN_ON_NETWORK' }),
+      getTx: async (t) => (t === stamp ? { vin: [{ txid, vout: 0 }] } : null),
+      isUnspent: async () => undefined,
+    });
+    expect(await db('proven_tx_reqs').where({ txid: stamp }).first()).toMatchObject({ status: 'unmined', attempts: 0 });
   });
 
   test('a refused broadcast or an output the chain can’t confirm changes nothing', async () => {
