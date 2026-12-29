@@ -4,6 +4,7 @@
 
 - `repair`: a transaction the wallet had marked failed, and that is on the chain after all, waits for its proof afresh.
   Before, the wallet could mark it failed again straight away.
+- `repair`: an answer about another transaction than the one asked for is refused.
 
 ## 0.11.0
 

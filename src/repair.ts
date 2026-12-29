@@ -30,14 +30,20 @@ type Req = { provenTxReqId: number; txid: string; status: string; rawTx: Uint8Ar
 export type Post = (rawTxHex: string) => Promise<{ ok: boolean; status: number; txStatus?: string; detail?: string }>;
 export type IsUnspent = (txid: string, vout: number) => Promise<boolean | undefined>;
 /** A tx as the chain has it (its inputs), or null when the chain doesn't know it. */
-export type GetTx = (txid: string) => Promise<{ vin: { txid: string; vout: number }[] } | null>;
+export type GetTx = (txid: string) => Promise<{ txid?: string; vin: { txid: string; vout: number }[] } | null>;
+/** The answer must be about the tx we asked for: its inputs are marked spent and its outputs ours. */
+const sameTx = (asked: string, got: unknown) => {
+  if (String(got).toLowerCase() !== asked.toLowerCase()) throw new Error(`asked the chain for ${asked} and it answered with ${String(got).slice(0, 64)}`);
+};
 
 export const wocGetTx: GetTx = async (txid) => {
   const r = await fetch(`https://api.whatsonchain.com/v1/bsv/main/tx/hash/${txid}`, { signal: AbortSignal.timeout(15_000) });
   if (r.status === 404) return null;
   if (!r.ok) throw new Error(`WhatsOnChain ${r.status}`);
-  const j = (await r.json()) as { vin?: { txid: string; vout: number }[] };
-  return { vin: (j.vin ?? []).map((v) => ({ txid: v.txid, vout: v.vout })) };
+  const j = (await r.json()) as { txid?: string; vin?: { txid: string; vout: number }[] };
+  sameTx(txid, j.txid);
+  if (!Array.isArray(j.vin)) throw new Error(`the chain's answer for ${txid} has no inputs`);
+  return { txid, vin: j.vin.map((v) => ({ txid: v.txid, vout: v.vout })) };
 };
 
 /** POST one tx to ARC; ok when ARC took it (or already has it). */
@@ -132,7 +138,7 @@ export async function repairWallet(db: Db, o: { post?: Post; isUnspent?: IsUnspe
   for (const t of failed) {
     if (!t.txid) continue;
     const onChain = await getTx(t.txid).catch(() => null);
-    if (!onChain) continue;
+    if (!onChain || (onChain.txid !== undefined && onChain.txid.toLowerCase() !== t.txid.toLowerCase())) continue;
     await db('transactions').where({ transactionId: t.transactionId }).update({ status: 'unproven' });
     // attempts back to 0: the wallet gives up on a proof by this count before it asks for one, and would fail the tx again.
     await db('proven_tx_reqs').where({ txid: t.txid }).update({ status: 'unmined', attempts: 0 });

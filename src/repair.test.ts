@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import knexFactory, { type Knex } from 'knex';
 import { LockingScript, P2PKH, PrivateKey, Transaction } from '@bsv/sdk';
-import { assertNothingUnsent, extendedHex, repairWallet } from './repair';
+import { assertNothingUnsent, extendedHex, repairWallet, wocGetTx } from './repair';
 
 let db: Knex;
 beforeEach(async () => {
@@ -118,6 +118,26 @@ describe('bwalletx repair', () => {
       isUnspent: async () => undefined,
     });
     expect(await db('proven_tx_reqs').where({ txid: stamp }).first()).toMatchObject({ status: 'unmined', attempts: 0 });
+  });
+
+  test('the chain answers about another transaction: nothing is changed', async () => {
+    const { txid } = await seed();
+    const stamp = 'b0'.repeat(32), other = 'b1'.repeat(32);
+    const answer = { txid: other, vin: [{ txid, vout: 0 }] };
+    const r = await repairWallet(db, { post: async () => ({ ok: true, status: 200, txStatus: 'SEEN_ON_NETWORK' }), getTx: async () => answer, isUnspent: async () => undefined });
+    expect(r.landed).toEqual([]);
+    expect((await db('transactions').where({ transactionId: 2 }).first()).status).toBe('failed');
+    const real = globalThis.fetch;
+    try {
+      for (const body of [answer, { vin: answer.vin }, { txid: stamp }]) {
+        globalThis.fetch = (async () => new Response(JSON.stringify(body))) as never;
+        await expect(wocGetTx(stamp)).rejects.toThrow();
+      }
+      globalThis.fetch = (async () => new Response(JSON.stringify({ ...answer, txid: stamp }))) as never;
+      expect(await wocGetTx(stamp)).toEqual({ txid: stamp, vin: answer.vin });
+    } finally {
+      globalThis.fetch = real;
+    }
   });
 
   test('a refused broadcast or an output the chain can’t confirm changes nothing', async () => {
