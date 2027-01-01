@@ -12,7 +12,7 @@ import { PrivateKey, ProtoWallet } from '@bsv/sdk';
 const dir = mkdtempSync(join(tmpdir(), 'bwx-serve-signin-'));
 process.env.BWALLETX_HOME = dir;
 const { writeConfig } = await import('./store');
-const { serve, signInBindingRefusal, insecureOrigin, hubProtocolRefusal, HUB_ORIGIN } = await import('./brc100');
+const { serve, signInBindingRefusal, loginText, insecureOrigin, hubProtocolRefusal, HUB_ORIGIN } = await import('./brc100');
 const { issueToken } = await import('./servePairing');
 
 const cleanups: (() => unknown)[] = [];
@@ -24,9 +24,26 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const A = 'https://a.example';
 const B = 'https://b.example';
 const bytes = (s: string) => Array.from(Buffer.from(s, 'utf8'));
-const msg = (origin: string, ...extra: string[]) =>
-  [`Sign in to ${new URL(origin).host} with bWallet`, '', `Origin: ${origin}`, 'Nonce: abcdefgh12', ...extra].join('\n');
+const EXP = new Date(Date.now() + 120_000).toISOString();
+const msg = (origin: string, ...extra: string[]) => [loginText(origin, 'abcdefgh12', EXP), ...extra].join('\n');
 const signIn = (text: string) => ({ protocolID: [2, 'bwallet sign in'], keyID: 'abcdefgh12', counterparty: 'anyone', data: bytes(text) });
+
+/** bit-sign src/lib/b-service-rules.ts linkMessage. */
+const linkMsg = (origin: string, label?: string) =>
+  [
+    'Link Shop to your bWalletX',
+    ...(label ? [`Shop account: ${label}`] : []),
+    '',
+    'Shop may take its fees from your balance: at most $1 a charge and $20 a day.',
+    'You can unlink it at any time.',
+    '',
+    'Service: shop',
+    `Origin: ${origin}`,
+    `Identity: 02${'ab'.repeat(32)}`,
+    'Nonce: abcdefgh12',
+    `Expires: ${EXP}`,
+  ].join('\n');
+const service = (text: string) => ({ ...signIn(text), protocolID: [2, 'bwallet service link'] });
 
 async function setup(origins = ['a.example', 'b.example', 'localhost:3000'], opts: { loginKeys?: string[] } = {}) {
   writeConfig({ accounts: { main: { name: 'main', kind: 'paired', identityAddress: '1x', payAddress: '', ordAddress: '', dailyCapUsd: null, stopped: false, importedAt: Date.now() } }, defaultAccount: 'main' } as never);
@@ -84,16 +101,17 @@ describe('serve sign-in is bound to the requesting origin', () => {
     expect(bad.headers.get('access-control-allow-origin')).toBeNull();
   });
 
-  it('a client with no Origin must name a full web origin to sign in', async () => {
+  it('no Origin header, no sign-in: Originator is only the caller\'s word', async () => {
     const { post, calls, tokenLocal } = await setup();
     // Bare hosts carry no scheme: "localhost:3000" parses as a URL with the opaque origin "null".
     for (const [originator, token] of [['localhost:3000', tokenLocal], ['a.example', undefined]] as const) {
       const r = await post(signIn(msg('http://localhost:3000')), { Originator: originator }, token);
       expect(r.status).toBe(400);
-      expect(String(r.body.message)).toMatch(/no origin/);
+      expect(String(r.body.message)).toMatch(/needs the Origin header/);
     }
+    expect((await post(signIn(msg(A)), { Originator: A })).status).toBe(400);
+    expect((await post(service(linkMsg(A)), { Originator: A })).status).toBe(400);
     expect(calls).toEqual([]);
-    expect((await post(signIn(msg(A)), { Originator: A })).status).toBe(200);
   });
 
   it('refuses any Origin line that is not exactly the requesting origin', async () => {
@@ -110,12 +128,77 @@ describe('serve sign-in is bound to the requesting origin', () => {
     ];
     for (const t of texts) expect((await post(signIn(t), { Origin: A })).status, t).toBe(400);
     expect(calls).toEqual([]);
-    expect(signInBindingRefusal({ data: bytes(msg(A).replace(/\n/g, '\r\n').replace(`Origin: ${A}`, `Origin: ${A}/`)) }, A)).toBeNull();
+  });
+
+  it('signs only the whole known text, byte for byte, for exactly the asking origin', async () => {
+    const { post, calls } = await setup();
+    const texts = [
+      msg(A, 'Pay 1 BSV'),
+      `${msg(A)}\n`,
+      ` ${msg(A)}`,
+      `\ufeff${msg(A)}`,
+      msg(A).replace(/\n/g, '\r\n'),
+      msg(A).replace('It does not spend anything.', ''),
+      msg(A).replace(`Origin: ${A}`, `Origin: ${A}/`),
+      msg(A).replace(`Origin: ${A}`, 'Origin: https://A.example'),
+      msg(A).replace(`Origin: ${A}`, `Origin: ${A}:443`),
+      msg(A).replace('to a.example', 'to b.example'),
+      msg(A).replace('Nonce: abcdefgh12', 'Nonce: abcdefgh13'),
+      msg(A).replace(EXP, new Date(Date.now() - 1000).toISOString()),
+      msg(A).replace(EXP, new Date(Date.now() + 86_400_000).toISOString()),
+    ];
+    for (const t of texts) expect((await post(signIn(t), { Origin: A })).status, JSON.stringify(t)).toBe(400);
+    expect((await post({ ...signIn(msg(A)), counterparty: 'self' }, { Origin: A })).status).toBe(400);
+    expect((await post({ ...signIn(msg(A)), hashToDirectlySign: [1] }, { Origin: A })).status).toBe(400);
+    expect(calls).toEqual([]);
+  });
+
+  it('look-alike origins, other schemes and ports, and the names of this machine never stand in for each other', () => {
+    const near = [
+      A,
+      'https://a.example.evil.example',
+      'https://evil.example',
+      'https://xn--a-0ga.example',
+      'http://a.example',
+      'https://a.example:8443',
+      'https://a.example.',
+      'https://www.a.example',
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+      'http://[::1]:3000',
+      'https://localhost:3000',
+      'http://localhost:3001',
+    ];
+    for (const page of near)
+      for (const named of near) expect(signInBindingRefusal(signIn(msg(named)), page) === null, `${named} asked by ${page}`).toBe(named === page);
+  });
+
+  it('a service link: the whole known text, for exactly the asking origin', async () => {
+    const { post, calls } = await setup();
+    expect((await post(service(linkMsg(A)), { Origin: A })).status).toBe(200);
+    expect((await post(service(linkMsg(A, 'My shop')), { Origin: A })).status).toBe(200);
+    calls.length = 0;
+    const bad = [
+      linkMsg(B),
+      linkMsg('https://shop.a.example'),
+      linkMsg('https://example'),
+      `${linkMsg(A)}\nPay`,
+      linkMsg(A, `x\nOrigin: ${B}`),
+      linkMsg(A).replace('$20 a day', 'anything a day'),
+      linkMsg(A).replace('Nonce: abcdefgh12', 'Nonce: abcdefgh13'),
+      msg(A),
+    ];
+    for (const t of bad) expect((await post(service(t), { Origin: A })).status, t).toBe(400);
+    expect((await post({ ...service(linkMsg(B)), protocolID: [2, ' Bwallet Service Link '] }, { Origin: A })).status).toBe(400);
+    expect((await post(signIn(linkMsg(A)), { Origin: A })).status).toBe(400);
+    expect(calls).toEqual([]);
   });
 
   it('reads a text full of blank lines quickly', () => {
     const t = Date.now();
-    expect(signInBindingRefusal({ data: bytes('\n'.repeat(60_000) + 'x') }, A)).toMatch(/does not name/);
+    const access = (text: string) => ({ ...signIn(text), protocolID: [2, 'bwalletx access'] });
+    expect(signInBindingRefusal(access('\n'.repeat(60_000) + 'x'), A)).toMatch(/does not name/);
+    expect(signInBindingRefusal(signIn('\n'.repeat(60_000) + 'x'), A)).toMatch(/could not be read/);
     expect(Date.now() - t).toBeLessThan(500);
   });
 
