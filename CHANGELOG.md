@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **`serve`: a sign-in is signed only over its whole standard text**, for exactly the site asking: scheme, host and port.
+  Linking a partner service follows the same rule. `localhost`, `127.0.0.1` and other ports are different sites.
+- **`serve`: a sign-in needs the `Origin` header** a browser sends. A program that sent only `Originator` could sign in
+  before; it can't now.
+
 ## 0.11.0
 
 - **Stop holds everything that can send.** `repair`, `brc100 fund`, mints on a paired phone and an account's own stop

@@ -125,7 +125,7 @@ describe('serve payment safety', () => {
   // b-Aware 28 Oct 2026 (hilmiadi677, H-1): with several sites, one paired site got a sign-in signature for another.
   it('signs a "Sign in with bWalletX" message only for the site asking', async () => {
     const msg = (origin: string) =>
-      [`Sign in to ${new URL(origin).host} with bWallet`, '', 'This proves you hold this wallet. It does not spend anything.', '', `Origin: ${origin}`, 'Nonce: abcdefgh12', 'Expires: 2099-01-01T00:00:00.000Z'].join('\n');
+      [`Sign in to ${new URL(origin).host} with bWallet`, '', 'This proves you hold this wallet. It does not spend anything.', '', `Origin: ${origin}`, 'Nonce: abcdefgh12', `Expires: ${new Date(Date.now() + 60_000).toISOString()}`].join('\n');
     const signIn = (origin: string, protocol = 'bwallet sign in') => ({
       protocolID: [2, protocol],
       keyID: 'abcdefgh12',

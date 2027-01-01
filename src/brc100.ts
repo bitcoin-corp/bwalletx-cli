@@ -713,7 +713,9 @@ export const insecureOrigin = (origin: string) => {
  * site, so with several sites allowed one paired site could ask for a sign-in signature over ANOTHER site's
  * challenge and replay it there. A sign-in is signed only when its text names the requesting origin and no other.
  */
-const SIGN_IN_PROTOCOLS = new Set(['bwallet sign in', 'bwalletx access']);
+const LINK_PROTOCOL = 'bwallet service link';
+const ACCESS_PROTOCOL = 'bwalletx access';
+const SIGN_IN_PROTOCOLS = new Set(['bwallet sign in', LINK_PROTOCOL, ACCESS_PROTOCOL]);
 export const isSignInCall = (call: string, args: unknown) => {
   if (!['createSignature', 'createHmac'].includes(call)) return false;
   const p = (args as { protocolID?: unknown } | null)?.protocolID;
@@ -760,19 +762,95 @@ export const hubProtocolRefusal = (call: string, args: unknown, requestOrigin: s
   return HUB_LINE.test(text) ? null : 'the hub sign-in text does not name id.bwalletx.com';
 };
 
-/** Why this sign-in must not be signed for `requestOrigin`, or null. Fails closed on anything it can't read. */
-export const signInBindingRefusal = (args: unknown, requestOrigin: string): string | null => {
+const signText = (args: unknown, max = 2048): string | { error: string } => {
   const a = (args ?? {}) as { data?: unknown; hashToDirectlySign?: unknown };
-  if (a.hashToDirectlySign !== undefined) return 'a sign-in must sign its text, not a hash';
+  if (a.hashToDirectlySign !== undefined) return { error: 'a sign-in must sign its text, not a hash' };
   const d = a.data;
-  if (!Array.isArray(d) || !d.length || d.length > 64 * 1024 || !d.every((b) => Number.isInteger(b) && b >= 0 && b <= 255))
-    return 'the sign-in text could not be read';
-  let text: string;
+  if (!Array.isArray(d) || !d.length || d.length > max || !d.every((b) => Number.isInteger(b) && b >= 0 && b <= 255))
+    return { error: 'the sign-in text could not be read' };
   try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(d as number[]));
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(d as number[]));
   } catch {
-    return 'the sign-in text could not be read';
+    return { error: 'the sign-in text could not be read' };
   }
+};
+
+/** The whole text @bwalletx/connect and bit-sign ask a wallet to sign in with (connect src/server.ts loginMessage). */
+export const loginText = (origin: string, nonce: string, expires: string) =>
+  [
+    `Sign in to ${new URL(origin).host} with bWallet`,
+    '',
+    'This proves you hold this wallet. It does not spend anything.',
+    '',
+    `Origin: ${origin}`,
+    `Nonce: ${nonce}`,
+    `Expires: ${expires}`,
+  ].join('\n');
+
+const ISO = '\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:?\\d{2})';
+const NONCE = '[A-Za-z0-9_-]{8,128}';
+const MONEY = '(?:\\d{1,2}¢|\\$\\d{1,6}(?:\\.\\d{2})?)';
+/** bit-sign's text for linking a partner service, whole (src/lib/b-service-rules.ts linkMessage). */
+const LINK_TEXT = new RegExp(
+  [
+    '^Link (.{1,40}) to your bWalletX\n(?:\\1 account: (.{1,80})\n)?',
+    `\\1 may take its fees from your balance: at most ${MONEY} a charge and ${MONEY} a day\\.`,
+    'You can unlink it at any time\\.',
+    '',
+    'Service: [a-z][a-z0-9-]{1,31}',
+    'Origin: (\\S+)',
+    'Identity: 0[23][0-9a-f]{64}',
+    `Nonce: (${NONCE})`,
+    `Expires: (${ISO})$`,
+  ].join('\n'),
+);
+// eslint-disable-next-line no-control-regex
+const NOT_ONE_LINE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+/** The longest challenge our servers hand out is ten minutes; five more for a clock that is behind. */
+const MAX_AHEAD_MS = 15 * 60_000;
+
+const protocolName = (args: unknown) => {
+  const p = (args as { protocolID?: unknown } | null)?.protocolID;
+  return Array.isArray(p) && typeof p[1] === 'string' ? p[1].trim().toLowerCase() : '';
+};
+
+/**
+ * Why this sign-in or service link must not be signed for `requestOrigin`, or null. The whole text has to be the known
+ * one for exactly that origin, byte for byte, with keyID = its nonce; the same rule as the bWalletX app
+ * (src/services/signInBinding.ts). Fails closed on anything it can't read.
+ */
+export const signInBindingRefusal = (args: unknown, requestOrigin: string, now = Date.now()): string | null => {
+  const name = protocolName(args);
+  if (name === ACCESS_PROTOCOL) return accessRefusal(args, requestOrigin);
+  const text = signText(args);
+  if (typeof text !== 'string') return text.error;
+  const want = originOf(requestOrigin);
+  if (!want) return 'the requesting site has no origin';
+  const { keyID, counterparty } = args as { keyID?: unknown; counterparty?: unknown };
+  if (counterparty !== 'anyone') return 'a sign-in must use counterparty anyone';
+  if (typeof keyID !== 'string' || !new RegExp(`^${NONCE}$`).test(keyID)) return 'the sign-in nonce is not one';
+  let expires: string | undefined;
+  if (name === LINK_PROTOCOL) {
+    const m = LINK_TEXT.exec(text);
+    if (!m || NOT_ONE_LINE.test(m[1]!) || NOT_ONE_LINE.test(m[2] ?? '')) return 'the link text is not a known one';
+    if (m[3] !== want) return `this link is for another site, not ${want}`;
+    if (m[4] !== keyID) return 'the link text does not match its nonce';
+    expires = m[5];
+  } else {
+    expires = new RegExp(`\\nExpires: (${ISO})$`).exec(text)?.[1];
+    if (!expires || text !== loginText(want, keyID, expires)) {
+      const named = originOf(/^Origin: (\S+)$/m.exec(text)?.[1] ?? '');
+      return named && named !== want ? `this sign-in is for another site, not ${want}` : 'the sign-in text is not a known one';
+    }
+  }
+  const exp = Date.parse(expires!);
+  return exp > now && exp - now <= MAX_AHEAD_MS ? null : 'this sign-in has expired';
+};
+
+/** 'bwalletx access' (bit-sign src/lib/access-403-rules.ts): its own text, which must name the requesting origin and no other. */
+const accessRefusal = (args: unknown, requestOrigin: string): string | null => {
+  const text = signText(args, 64 * 1024);
+  if (typeof text !== 'string') return text.error;
   const want = originOf(requestOrigin);
   if (!want) return 'the requesting site has no origin';
   const wantHost = new URL(want).host;
@@ -1251,6 +1329,12 @@ export async function serve(input: AgentWallet | ServeWallet, o: ServeOptions) {
       args = normalizeBRC100WalletByteFields(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) as Record<string, unknown>;
     } catch {
       return send(res, 400, refusal('bwalletx serve: bad JSON'), origin);
+    }
+    // A browser sends Origin on every call here and a page can't change it. Originator is only the caller's word: good
+    // enough for the calls that ask or are capped, not for signing a person in.
+    if (isSignInCall(call, args) && !req.headers.origin) {
+      say(`refused ${host} ${call}: a sign-in without an Origin header`);
+      return send(res, 400, refusal('bwalletx serve: a sign-in needs the Origin header a browser sends'), origin);
     }
     if (w.paired && args && typeof args === 'object' && args.privileged === true) {
       say(`refused ${host} ${call}: privileged calls are never forwarded`);

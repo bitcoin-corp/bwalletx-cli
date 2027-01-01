@@ -146,9 +146,10 @@ find it the same way they find BSV Desktop. Built on `@bsv/wallet-toolbox`; keys
 - **The gate**: every `createAction` is checked like a `send` for the BSV it takes out of the account
   (its outputs minus what the site's own inputs bring in), so the kill switch, daily cap, rate limit and a
   loaded strategy all apply. Refusals reach the site as a readable wallet error.
-- **Sign-ins**: a "Sign in with bWalletX" signature (protocols `bwallet sign in` and `bwalletx access`) is made
-  only when its text has an `Origin:` line that is exactly the requesting site's origin, and names no other. Hashes
-  are refused. A program that sends no `Origin` header must put the full origin (`https://…`) in `Originator`.
+- **Sign-ins**: a "Sign in with bWalletX" signature (protocol `bwallet sign in`), and a service link
+  (`bwallet service link`), is made only when the whole text is the standard one for exactly the requesting site's
+  origin. `bwalletx access` texts must name that origin and no other. Hashes are refused. A sign-in needs the `Origin`
+  header a browser sends; `Originator` alone is not enough.
   BRC-103 login signatures (used by authenticated fetch) carry no site name, so they are made only when one site
   is allowed and only for a server identity key you list with `--login-key <key>`; a refusal prints the key asked for.
   Plain `http://` sites are refused unless they are on this machine.
